@@ -13,6 +13,7 @@ function load(f) {
   vm.runInThisContext(code, { filename: f });
 }
 load('js/tokenizer.js');
+load('js/highlight.js'); // syntax coloring: pure range/span functions (no DOM)
 load('js/parser.js');
 load('js/formatter.js');
 load('js/diagram.js'); // buildDiagram is pure; renderDiagram needs DOM (not called here)
@@ -156,6 +157,151 @@ section('embedded sample (default page text)');
   const viewNode = d.nodes.find(n => n.title === 'dbo.vActiveParts');
   ok(viewNode && (!viewNode.cols || viewNode.cols.length === 0),
     'view box has no registered columns (sample carries no view DDL)');
+}
+
+/* ---------- syntax highlighting: tokenizer kinds + overlay spans ---------- */
+section('syntax highlighting (tokenizer kinds)');
+{
+  const KNOWN_KINDS = ['keyword', 'string', 'quoted_identifier', 'bracketed_identifier',
+    'line_comment', 'block_comment', 'number', 'operator', 'identifier', 'whitespace'];
+  const kindsOf = src => S.tokenize(src).map(t => t.kind);
+
+  ok(kindsOf('SELECT')[0] === 'keyword', 'SELECT classified keyword (upper case)');
+  ok(kindsOf('select')[0] === 'keyword', 'select classified keyword (lower case)');
+  ok(kindsOf('SeLeCt')[0] === 'keyword', 'SeLeCt classified keyword (mixed case)');
+
+  const cardKws = ['SELECT', 'FROM', 'WHERE', 'JOIN', 'ON', 'GROUP', 'ORDER', 'CREATE',
+    'VIEW', 'AS', 'DECLARE', 'INSERT', 'UPDATE', 'DELETE'];
+  const kwToks = S.tokenize(cardKws.join(' ')).filter(t => t.t !== 'ws');
+  ok(kwToks.length === cardKws.length && kwToks.every(t => t.kind === 'keyword'),
+    'all card-listed keywords classify as keywords (incl. DECLARE)');
+  const lowerToks = S.tokenize(cardKws.join(' ').toLowerCase()).filter(t => t.t !== 'ws');
+  ok(lowerToks.every(t => t.kind === 'keyword'), 'keyword classification is case-insensitive');
+
+  const escStr = S.tokenize("SELECT 'it''s ok' FROM t").filter(t => t.t === 'string');
+  ok(escStr.length === 1 && escStr[0].kind === 'string' && escStr[0].v === "'it''s ok'",
+    "string with '' escape is ONE string token, kind=string");
+  ok(S.tokenize("N'unicode'")[0].kind === 'string', "N'...' classified string");
+  ok(S.tokenize('-- hi')[0].kind === 'line_comment', 'line comment classified line_comment');
+  ok(S.tokenize('/* hi */')[0].kind === 'block_comment', 'block comment classified block_comment');
+  const ub = S.tokenize('/* oops');
+  ok(ub[0].kind === 'block_comment' && ub.errors.length === 1 &&
+    ub.errors[0].msg === 'Unterminated block comment',
+    'unterminated block comment: kind set AND tier-1 error intact');
+
+  ok(S.tokenize('42')[0].kind === 'number', 'integer 42 classified number');
+  ok(S.tokenize('3.14')[0].kind === 'number', 'decimal 3.14 classified number');
+  ok(S.tokenize('0x1F')[0].kind === 'number', 'hex 0x1F classified number');
+
+  const qi = S.tokenize('"odd name"')[0];
+  ok(qi.kind === 'quoted_identifier' && qi.quoted === true,
+    'quoted identifier classified quoted_identifier');
+  const bi = S.tokenize('[odd name]')[0];
+  ok(bi.kind === 'bracketed_identifier' && bi.bracketed === true,
+    'bracketed identifier classified bracketed_identifier');
+  ok(S.tokenize('dbo')[0].kind === 'identifier', 'plain identifier classified identifier');
+  ok(S.tokenize(',')[0].kind === 'operator', 'punctuation classified operator');
+  ok(S.tokenize('>=')[0].kind === 'operator', 'two-char operator classified operator');
+  ok(S.tokenize(' \t ')[0].kind === 'whitespace', 'whitespace classified whitespace');
+
+  // additive-classification guards: known kinds everywhere, stream untouched
+  const samp = readSample();
+  const sampToks = S.tokenize(samp);
+  ok(sampToks.every(t => KNOWN_KINDS.indexOf(t.kind) >= 0),
+    'every sample token carries a known kind');
+  let contiguous = sampToks.length > 0 && sampToks[0].s === 0;
+  for (let i = 1; i < sampToks.length; i++) {
+    if (sampToks[i].s !== sampToks[i - 1].e) contiguous = false;
+  }
+  ok(contiguous && sampToks[sampToks.length - 1].e === samp.length,
+    'token stream still covers the source contiguously (classification is additive)');
+  ok(S.significant(sampToks).every(t => t.kind), 'significant() tokens keep their kind');
+
+  const ue = S.tokenize("SELECT 'abc");
+  ok(JSON.stringify(ue.errors) === JSON.stringify([{ s: 7, e: 11, msg: 'Unterminated string literal' }]),
+    'unterminated-string error shape unchanged {s,e,msg}');
+
+  const mTok = S.parseScript(samp);
+  ok(mTok.tokens && mTok.tokens.length === sampToks.length,
+    'parseScript exposes raw tokens (incl. comments) for the overlay');
+}
+
+section('syntax highlighting (overlay ranges + spans)');
+{
+  const src = "SELECT name, 'x' AS lbl -- note\nFROM dbo.T";
+  const ranges = S.syntaxRangesOf(src);
+
+  const kw = ranges.find(r => r.cls === 'tk-keyword' && src.slice(r.s, r.e) === 'SELECT');
+  ok(kw && kw.s === 0 && kw.e === 6, 'keyword range covers SELECT at exact offsets');
+  ok(ranges.some(r => r.cls === 'tk-string' && src.slice(r.s, r.e) === "'x'"),
+    'string range covers the literal');
+  ok(ranges.some(r => r.cls === 'tk-comment' && src.slice(r.s, r.e) === '-- note'),
+    'comment range covers the line comment');
+  ok(ranges.length > 0 && ranges.every(r => r.cls.indexOf('tk-') === 0),
+    'syntax ranges only ever carry tk-* classes (never err)');
+  let sorted = true;
+  for (let i = 1; i < ranges.length; i++) {
+    if (ranges[i].s < ranges[i - 1].e) sorted = false;
+  }
+  ok(sorted && ranges[0].s >= 0 && ranges[ranges.length - 1].e <= src.length,
+    'syntax ranges sorted, non-overlapping, in bounds');
+
+  // overlap priority: err > gold > syntax
+  const err = [{ s: 0, e: 6, cls: 'err', title: 'boom' }];
+  const mergedErr = S.mergeRanges([], err, ranges);
+  const errSeg = mergedErr.find(r => r.cls === 'err');
+  ok(errSeg && errSeg.s === 0 && errSeg.e === 6 && errSeg.title === 'boom',
+    'error range wins over syntax inside its span');
+  ok(mergedErr.some(r => r.cls === 'tk-string'), 'syntax survives outside the error span');
+  const fIdx = src.indexOf('FROM');
+  const mergedGold = S.mergeRanges([{ s: fIdx, e: fIdx + 4, cls: 'hl' }], [], ranges);
+  const goldSeg = mergedGold.find(r => r.s <= fIdx && r.e >= fIdx + 4);
+  ok(goldSeg && goldSeg.cls === 'hl', 'gold range wins over syntax (selection stays a <mark>)');
+
+  // cls-less legacy gold ranges (currentGoldRanges shape: {s, e} only) must
+  // not throw, must paint as <mark>, and must outrank syntax on overlap
+  const mergedBare = S.mergeRanges([{ s: 0, e: 6 }], [], ranges);
+  ok(mergedBare.some(r => r.cls === 'hl' && r.s === 0 && r.e === 6),
+    'cls-less gold range normalized to hl (outranks syntax)');
+  ok(S.paintHighlight(src, mergedBare).includes('<mark>SELECT</mark>'),
+    'cls-less gold paints as <mark> without throwing');
+
+  // painted HTML: spans for syntax, marks reserved for err/gold
+  const html = S.paintHighlight(src, ranges);
+  ok(html.includes('<span class="tk-keyword">SELECT</span>'), 'keyword span rendered');
+  ok(html.includes('<span class="tk-comment">-- note</span>'), 'comment span rendered');
+  ok(html.includes('<span class="tk-string">'), 'string span rendered');
+  ok(!html.includes('<mark'), 'no marks when only syntax ranges are painted');
+  ok(html.includes('name') && !html.includes('tk-identifier'),
+    'uncolored categories stay plain text (identifiers never get a span)');
+
+  // byte-identical legacy outputs (gold + err only, no syntax)
+  ok(S.paintHighlight('FROM t', [{ s: 0, e: 4, cls: 'hl' }]) === '<mark>FROM</mark> t',
+    'gold mark HTML byte-identical to legacy paintHighlight');
+  const badX = S.tokenize("SELECT 'x");
+  const xErr = badX.errors.map(er => ({ s: er.s, e: er.e, cls: 'err', title: 'line 1: Unterminated string literal' }));
+  ok(S.paintHighlight("SELECT 'x", xErr) ===
+    'SELECT <mark class="err" title="line 1: Unterminated string literal">\'x</mark>',
+    'error mark HTML byte-identical to legacy paintHighlight');
+  ok(S.esc('<a & "b">') === '&lt;a &amp; &quot;b&quot;&gt;', 'esc() unchanged (&, <, >, ")');
+
+  // error marks coexist with coloring on a broken script
+  const badSrc = "SELECT 'unterminated";
+  const badToks = S.tokenize(badSrc);
+  const badErr = badToks.errors.map(er => ({ s: er.s, e: er.e, cls: 'err', title: 'x' }));
+  const badHtml = S.paintHighlight(badSrc, S.mergeRanges([], badErr, S.syntaxRanges(badToks)));
+  ok(badHtml.includes('<mark class="err"'), 'error mark still present alongside coloring');
+  ok(badHtml.includes('<span class="tk-keyword">SELECT</span>'),
+    'keyword colored next to the error mark');
+  ok(!badHtml.includes('tk-string'), 'unterminated string stays an error mark, not a string span');
+
+  // end-to-end on the embedded sample
+  const sampHtml = S.paintHighlight(readSample(), S.syntaxRangesOf(readSample()));
+  ok(/<span class="tk-keyword">SELECT/.test(sampHtml), 'sample: keyword spans rendered');
+  ok(/<span class="tk-comment">--/.test(sampHtml), 'sample: comment spans rendered');
+  ok(/<span class="tk-string">'/.test(sampHtml), 'sample: string spans rendered');
+  ok(/<span class="tk-number">/.test(sampHtml), 'sample: number spans rendered');
+  ok(!sampHtml.includes('mark class="err"'), 'sample: zero error marks alongside coloring');
 }
 
 /* ---------- formatter ---------- */

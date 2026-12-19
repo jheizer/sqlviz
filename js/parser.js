@@ -879,7 +879,7 @@
     if (!main && queries.length) main = queries[0];
 
     return { src: src, columnMap: columnMap, cteNames: cteNames, queries: queries, main: main,
-             errors: rawTokens.errors || [] };
+             errors: rawTokens.errors || [], tokens: rawTokens };
   }
 
   /* ---------------- highlight ranges (pure model logic) ---------------- */

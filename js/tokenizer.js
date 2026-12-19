@@ -2,6 +2,12 @@
  * Emits tokens with absolute character offsets so the parser and the
  * highlighter can map back into the original text.
  *
+ * Every token also carries a `kind` classification (additive — the t/v/s/e
+ * fields and the attached .errors array are untouched): keyword, string,
+ * quoted_identifier, bracketed_identifier, line_comment, block_comment,
+ * number, operator, identifier, whitespace. Consumed by js/highlight.js
+ * for editor syntax coloring.
+ *
  * Tier-1 syntax errors: the lexer pass also collects "broken under any
  * dialect" problems — unterminated strings / quoted identifiers / bracketed
  * identifiers / block comments and unbalanced parens & brackets — as
@@ -25,6 +31,47 @@
   }
 
   var TWO_CHAR_OPS = ['<=', '>=', '<>', '!=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '::'];
+
+  // Keyword set for syntax coloring — mirrors the KEYWORDS list in
+  // js/formatter.js (keep the two in sync) plus DECLARE, which the
+  // formatter list lacks but SQL editors are expected to highlight.
+  var SYNTAX_KEYWORDS = (function () {
+    var list = ('ADD ALL ALTER AND ANY AS ASC BEGIN BETWEEN BREAK BY CASCADE CASE ' +
+      'CAST CHECK COLUMN COMMIT CONSTRAINT CONTAINS CONTAINSTABLE CREATE CROSS ' +
+      'CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DATABASE ' +
+      'DEFAULT DELETE DESC DISTINCT DROP ELSE END EXCEPT EXEC EXECUTE EXISTS EXIT ' +
+      'EXTERNAL FULL FROM FULLTEXT GO GRANT GROUP HAVING HOLDLOCK IDENTITY IF IN ' +
+      'INDEX INNER INSERT INTERSECT INTO IS JOIN KEY LEFT LIKE NOCHECK NOLOCK NOT ' +
+      'NULL OF OFF ON OPEN OPTION OR ORDER OUTER OVER PERCENT PIVOT PRIMARY PRINT ' +
+      'PROC PROCEDURE PUBLIC RAISERROR READ READTEXT REPLICATION RESTORE RESTRICT ' +
+      'RETURN REVOKE RIGHT ROLLBACK ROWCOUNT ROWGUIDCOL ROWLOCK ROWS RULE SAVE ' +
+      'SCHEMA SECURITYAUDIT SELECT SEMANTICKEYPHRASETABLE SET SETUSER SHUTDOWN ' +
+      'SOME STATISTICS TABLE TEXTSIZE THEN TO TOP TRAN TRANSACTION TRIGGER ' +
+      'TRUNCATE TRY_CONVERT TSEQUAL UNION UNIQUE UPDATE UPDATETEXT USE USER ' +
+      'VALUES VARYING VIEW WHEN WHERE WHILE WITH WRITETEXT APPLY MERGE OUTPUT ' +
+      'OFFSET FETCH NEXT ONLY TIES FILTER DECLARE').split(' ');
+    var m = {};
+    for (var i = 0; i < list.length; i++) m[list[i]] = true;
+    return m;
+  })();
+
+  // Additive post-pass: stamps `kind` on every token. Never mutates the
+  // token stream itself (t/v/s/e) nor the attached .errors property.
+  function classify(tokens) {
+    for (var i = 0; i < tokens.length; i++) {
+      var t = tokens[i];
+      if (t.t === 'ws') t.kind = 'whitespace';
+      else if (t.t === 'comment') t.kind = t.v.charAt(1) === '*' ? 'block_comment' : 'line_comment';
+      else if (t.t === 'string') t.kind = 'string';
+      else if (t.t === 'number') t.kind = 'number';
+      else if (t.t === 'word') {
+        t.kind = t.quoted ? 'quoted_identifier'
+          : t.bracketed ? 'bracketed_identifier'
+            : SYNTAX_KEYWORDS[t.v.toUpperCase()] ? 'keyword' : 'identifier';
+      } else t.kind = 'operator'; // punct
+    }
+    return tokens;
+  }
 
   function tokenize(src) {
     var tokens = [];
@@ -159,6 +206,7 @@
       var po = parenStack.pop();
       errors.push({ s: po, e: po + 1, msg: "Unclosed '('" });
     }
+    classify(tokens);
     tokens.errors = errors; // attached property; significant() drops it, parser reads it first
     return tokens;
   }

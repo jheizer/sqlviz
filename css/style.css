@@ -16,6 +16,12 @@
   --purple: #bc8cff;
   --hl-bg: rgba(210, 153, 34, 0.28);
   --hl-border: rgba(210, 153, 34, 0.65);
+  /* syntax coloring palette — calm, readable on --bg-pane; red is reserved
+   * for tier-1 error marks and deliberately absent here */
+  --syn-keyword: var(--purple);
+  --syn-string: #98c379;
+  --syn-comment: var(--text-dim);
+  --syn-number: #56b6c2;
   --mono: "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", monospace;
 }
 
@@ -142,6 +148,14 @@ main { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
   border-radius: 3px;
   box-shadow: inset 0 -1px 0 var(--hl-border);
 }
+/* syntax coloring: color only — no background/weight/style, so overlay text
+ * keeps the textarea's exact metrics (pixel alignment). Rendered as spans,
+ * never marks, so highlightNode's mark:not(.err) gold scroll target and the
+ * err-badge's mark.err jump target stay unaffected. */
+#hl .tk-keyword { color: var(--syn-keyword); }
+#hl .tk-string { color: var(--syn-string); }
+#hl .tk-comment { color: var(--syn-comment); }
+#hl .tk-number { color: var(--syn-number); }
 
 #sql {
   position: absolute; inset: 0;
