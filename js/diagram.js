@@ -15,7 +15,8 @@
   var PAD = 10;
   var COL_GAP = 120;      // horizontal gap between table boxes in a row
   var PER_ROW = 5;        // tables per row before wrapping
-  var CHILD_GAP = 36;     // vertical gap between stacked child boxes
+  var CHILD_GAP = 36;     // vertical gap between a driver and its fanned child row
+  var FAN_GAP = 48;       // horizontal gap between child boxes fanned out under a driver
   var SECTION_GAP = 90;   // vertical gap between query sections
   var ORPHAN_COLS = 3;    // columns for the orphan-children grid
 
@@ -358,7 +359,10 @@
       for (r = 0; r < tableRowCount; r++) rowHeights[r] = 0;
       blockTables.forEach(function (t) {
         var h = t.h;
-        (kidsByDriver[t.id] || []).forEach(function (k) { h += CHILD_GAP + k.h; });
+        var ks = kidsByDriver[t.id] || [];
+        // children fan out in ONE row under the driver, so the row only grows by
+        // the gap + the tallest child (not the sum of every child's height)
+        if (ks.length) h += CHILD_GAP + Math.max.apply(null, ks.map(function (k) { return k.h; }));
         if (h > rowHeights[t._row]) rowHeights[t._row] = h;
       });
       var rowY = [];
@@ -386,20 +390,23 @@
         });
         contentBottom = orphanTop + Math.max.apply(null, colHeights);
       }
-      // stack children under their drivers (orphans are placed first so a
-      // driver that is itself an orphan child already has final coordinates)
+      // fan children out horizontally in one row under their driver (orphans are
+      // placed first so a driver that is itself an orphan child has final coords)
       Object.keys(kidsByDriver).forEach(function (key) {
         if (key === '_orphans') return;
         var drv = null;
         nodes.forEach(function (n) { if (n.id === key) drv = n; });
         if (!drv) return;
+        var kids = kidsByDriver[key];
+        var totalW = kids.length * NODE_W + (kids.length - 1) * FAN_GAP;
+        // center the fan under the driver, but keep it on-canvas (never left of 48)
+        var fanLeft = Math.max(48, drv.x + drv.w / 2 - totalW / 2);
         var y = drv.y + drv.h + CHILD_GAP;
-        kidsByDriver[key].forEach(function (k) {
-          k.x = drv.x;
+        kids.forEach(function (k, i) {
+          k.x = fanLeft + i * (NODE_W + FAN_GAP);
           k.y = y;
-          y += k.h + CHILD_GAP;
         });
-        var bottom = y - CHILD_GAP;
+        var bottom = y + Math.max.apply(null, kids.map(function (k) { return k.h; }));
         if (bottom > contentBottom) contentBottom = bottom;
       });
 
@@ -733,20 +740,35 @@
     return [acx, a.y, bcx, b.y + b.h];
   }
 
-  /* Vertical-first routing for apply/subquery edges whose child box is
-   * stacked under its driver: leave the driver's BOTTOM edge, enter the
-   * child's TOP edge. A clear vertical shot is a single straight drop; an
-   * obstacle in the way gets a U-detour — down, out to a side lane, down the
-   * lane, back in above the child, then down into its top. Parallel detours
-   * spread their first turns through the gap under the driver and stack their
-   * lanes outward so no two horizontals or lanes ever coincide. Pure geometry;
-   * exported for tests. */
-  var LANE_GAP = 26;   // lane distance from the box column
-  var LANE_STEP = 14;  // per-edge lane offset so parallel lanes never coincide
+  /* Fan routing for apply/subquery edges whose child boxes spread out in a row
+   * under their driver: each edge is a straight DIAGONAL from a port on the
+   * driver's BOTTOM edge to the child's TOP edge. Ports are spread along the
+   * driver bottom in the children's left-to-right order, so the diagonals fan
+   * out and never cross. If a diagonal would pierce another box (e.g. after a
+   * drag), fall back to an elbow: drop to the mid-gap, across, then down. Pure
+   * geometry; exported for tests. */
   var PORT_PAD = 24;   // keep ports this far from the box corners
-  var PORT_STEP = 28;  // spacing between multiple ports along one edge
 
   function clampPort(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  // Liang-Barsky segment vs AABB: true when segment (x1,y1)-(x2,y2) touches the
+  // box (inflated by margin m). Used to decide fan-vs-elbow.
+  function segHitsBox(x1, y1, x2, y2, nd, m) {
+    m = m || 0;
+    var dx = x2 - x1, dy = y2 - y1;
+    var t0 = 0, t1 = 1;
+    var p = [-dx, dx, -dy, dy];
+    var q = [x1 - (nd.x - m), (nd.x + nd.w + m) - x1, y1 - (nd.y - m), (nd.y + nd.h + m) - y1];
+    for (var i = 0; i < 4; i++) {
+      if (p[i] === 0) { if (q[i] < 0) return false; }
+      else {
+        var r = q[i] / p[i];
+        if (p[i] < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else { if (r < t0) return false; if (r < t1) t1 = r; }
+      }
+    }
+    return true;
+  }
 
   function edgeRoutes(nodes, edges) {
     var byId = {};
@@ -756,64 +778,43 @@
       if (e.kind !== 'apply' && e.kind !== 'subquery') return;
       var a = byId[e.from], b = byId[e.to];
       if (!a || !b) return;
-      if (b.y <= a.y + a.h) return; // child not below its driver: keep straight
+      if (b.y <= a.y + a.h) return; // child not below its driver: keep the join anchor
       (groups[e.from] || (groups[e.from] = [])).push({ i: i, e: e, drv: a, child: b });
     });
     var routes = {};
     Object.keys(groups).forEach(function (key) {
       var list = groups[key];
-      list.sort(function (p, q) { return p.child.y - q.child.y; }); // stack order
-      var colLeft = Math.min.apply(null, list.map(function (o) { return o.child.x; }));
-      var colRight = Math.max.apply(null, list.map(function (o) { return o.child.x + o.child.w; }));
-      var leftSide = list[0].drv.x >= 88; // enough room for lanes on the left?
-
-      // classify each edge: straight (clear vertical shot) or detour (blocked)
-      list.forEach(function (o) {
-        var aBot = o.drv.y + o.drv.h, bTop = o.child.y;
-        var ovL = Math.max(o.drv.x, o.child.x) + PORT_PAD;
-        var ovR = Math.min(o.drv.x + o.drv.w, o.child.x + o.child.w) - PORT_PAD;
-        o.obs = nodes.filter(function (n) {
-          return n !== o.drv && n !== o.child && n.y < bTop && n.y + n.h > aBot;
-        });
-        var cx = (ovL + ovR) / 2;
-        o.straight = ovL <= ovR && !o.obs.some(function (n) { return cx > n.x && cx < n.x + n.w; });
-      });
-      var detours = list.filter(function (o) { return !o.straight; });
-      var detourN = 0;
-      list.forEach(function (o) {
+      // fan order: children left-to-right so the bottom ports never cross
+      list.sort(function (p, q) { return (p.child.x + p.child.w / 2) - (q.child.x + q.child.w / 2); });
+      var n = list.length;
+      list.forEach(function (o, idx) {
         var a = o.drv, b = o.child;
         var aBot = a.y + a.h, bTop = b.y;
-        if (o.straight) {
-          var ovL = Math.max(a.x, b.x) + PORT_PAD;
-          var ovR = Math.min(a.x + a.w, b.x + b.w) - PORT_PAD;
-          var x = clampPort((ovL + ovR) / 2, ovL, ovR);
-          routes[o.i] = { kind: 'straight', x: x, y1: aBot, y2: bTop, drv: a, child: b, edge: o.e };
-          return;
+        var bcx = b.x + b.w / 2;
+        var portX;
+        if (n === 1) {
+          portX = clampPort(bcx, a.x + PORT_PAD, a.x + a.w - PORT_PAD);
+        } else {
+          portX = a.x + PORT_PAD + (a.w - 2 * PORT_PAD) * idx / (n - 1);
         }
-        var k = detourN++;
-        var laneX = leftSide ? colLeft - LANE_GAP - k * LANE_STEP
-                             : colRight + LANE_GAP + k * LANE_STEP;
-        var exitX = clampPort(a.x + PORT_PAD + k * PORT_STEP, a.x + 8, a.x + a.w - 8);
-        var entryX = clampPort(b.x + PORT_PAD + k * PORT_STEP, b.x + 8, b.x + b.w - 8);
-        var minTop = o.obs.length ? Math.min.apply(null, o.obs.map(function (n) { return n.y; })) : aBot;
-        var maxBot = o.obs.length ? Math.max.apply(null, o.obs.map(function (n) { return n.y + n.h; })) : aBot;
-        var gap = Math.max(minTop - aBot, 1);
-        var turnY1 = aBot + gap * (k + 1) / (detours.length + 1);
-        var turnY2 = o.obs.length ? (maxBot + bTop) / 2 : bTop - 12;
-        routes[o.i] = {
-          kind: 'detour', side: leftSide ? 'L' : 'R',
-          exitX: exitX, laneX: laneX, turnY1: turnY1, turnY2: turnY2, entryX: entryX,
-          y1: aBot, y2: bTop, drv: a, child: b, edge: o.e
-        };
+        var blocked = nodes.some(function (nd) {
+          return nd !== a && nd !== b && segHitsBox(portX, aBot, bcx, bTop, nd, 2);
+        });
+        if (blocked) {
+          routes[o.i] = { kind: 'elbow', x1: portX, y1: aBot, midY: (aBot + bTop) / 2,
+                          x2: bcx, y2: bTop, drv: a, child: b, edge: o.e };
+        } else {
+          routes[o.i] = { kind: 'fan', x1: portX, y1: aBot, x2: bcx, y2: bTop,
+                          drv: a, child: b, edge: o.e };
+        }
       });
     });
     return routes;
   }
 
   function routeD(rt) {
-    if (rt.kind === 'straight') return 'M ' + rt.x + ' ' + rt.y1 + ' L ' + rt.x + ' ' + rt.y2;
-    return 'M ' + rt.exitX + ' ' + rt.y1 + ' V ' + rt.turnY1 + ' H ' + rt.laneX +
-           ' V ' + rt.turnY2 + ' H ' + rt.entryX + ' V ' + rt.y2;
+    if (rt.kind === 'elbow') return 'M ' + rt.x1 + ' ' + rt.y1 + ' V ' + rt.midY + ' H ' + rt.x2 + ' V ' + rt.y2;
+    return 'M ' + rt.x1 + ' ' + rt.y1 + ' L ' + rt.x2 + ' ' + rt.y2;
   }
 
   function redrawEdges(diagram) {
@@ -826,15 +827,11 @@
       var rt = routes[i];
       if (rt) {
         e._path.setAttribute('d', routeD(rt));
-        if (rt.kind === 'straight') {
-          e._label.setAttribute('x', rt.x + 8);
-          e._label.setAttribute('y', (rt.y1 + rt.y2) / 2 + 4);
-          e._label.setAttribute('text-anchor', 'start');
-        } else {
-          e._label.setAttribute('x', rt.side === 'L' ? rt.laneX - 6 : rt.laneX + 6);
-          e._label.setAttribute('y', (rt.turnY1 + rt.turnY2) / 2 + 4);
-          e._label.setAttribute('text-anchor', rt.side === 'L' ? 'end' : 'start');
-        }
+        var mx = (rt.x1 + rt.x2) / 2;
+        var my = rt.kind === 'elbow' ? rt.midY : (rt.y1 + rt.y2) / 2;
+        e._label.setAttribute('x', mx);
+        e._label.setAttribute('y', my - 6);
+        e._label.setAttribute('text-anchor', 'middle');
         return; // routed edges carry no key labels
       }
       var pts = joinAnchor(a, b, e.fromCol, e.toCol);
@@ -901,6 +898,7 @@
   S.clearPositions = clearPositions;
   S.redrawEdges = redrawEdges;
   S.edgeRoutes = edgeRoutes;
+  S.segHitsBox = segHitsBox;
   S.rowY = rowY;
   S.joinAnchor = joinAnchor;
   S.getZoom = function () { return zoom; };

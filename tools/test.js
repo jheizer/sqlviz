@@ -457,30 +457,16 @@ section('tier-1 syntax errors');
   }
 }
 
-/* ---------- edge routing: vertical-first, straight when clear, U-detour ---------- */
-section('edge routing (vertical-first, no overlaps)');
+/* ---------- edge routing: children fan out under the driver, diagonal spokes ---------- */
+section('edge routing (fan-out, no crossings)');
 {
-  function segHitsRect(x1, y1, x2, y2, r) {
-    var pad = 2;
-    if (y1 === y2) { // horizontal segment
-      var lo = Math.min(x1, x2), hi = Math.max(x1, x2);
-      return y1 > r.y + pad && y1 < r.y + r.h - pad && hi > r.x + pad && lo < r.x + r.w - pad;
-    }
-    if (x1 === x2) { // vertical segment
-      var lo2 = Math.min(y1, y2), hi2 = Math.max(y1, y2);
-      return x1 > r.x + pad && x1 < r.x + r.w - pad && hi2 > r.y + pad && lo2 < r.y + r.h - pad;
-    }
-    return false;
-  }
-
+  // segments a route is made of, for the pierce audit
   function routeSegs(rt) {
-    if (rt.kind === 'straight') return [[rt.x, rt.y1, rt.x, rt.y2]];
+    if (rt.kind === 'fan') return [[rt.x1, rt.y1, rt.x2, rt.y2]];
     return [
-      [rt.exitX, rt.y1, rt.exitX, rt.turnY1],
-      [rt.exitX, rt.turnY1, rt.laneX, rt.turnY1],
-      [rt.laneX, rt.turnY1, rt.laneX, rt.turnY2],
-      [rt.laneX, rt.turnY2, rt.entryX, rt.turnY2],
-      [rt.entryX, rt.turnY2, rt.entryX, rt.y2]
+      [rt.x1, rt.y1, rt.x1, rt.midY],
+      [rt.x1, rt.midY, rt.x2, rt.midY],
+      [rt.x2, rt.midY, rt.x2, rt.y2]
     ];
   }
 
@@ -491,27 +477,29 @@ section('edge routing (vertical-first, no overlaps)');
     d.edges.forEach(function (e, i) { if (routes[i]) routed.push({ e: e, rt: routes[i] }); });
     ok(routed.length >= minRouted, label + ': ' + routed.length + ' routed edges (want >= ' + minRouted + ')');
     var problems = [];
-    // per driver: lanes, first turns and bottom ports must all be distinct
+    // per driver: bottom ports distinct AND ordered by child-x, so spokes never cross
     var byDriver = {};
     routed.forEach(function (r) {
       (byDriver[r.rt.drv.id] || (byDriver[r.rt.drv.id] = [])).push(r);
     });
     Object.keys(byDriver).forEach(function (k) {
       var g = byDriver[k];
-      var det = g.filter(function (r) { return r.rt.kind === 'detour'; });
-      var lanes = det.map(function (r) { return r.rt.laneX; });
-      if (new Set(lanes).size !== lanes.length) problems.push('shared lane in driver ' + k);
-      var tys = det.map(function (r) { return r.rt.turnY1; });
-      if (new Set(tys).size !== tys.length) problems.push('shared first turn in driver ' + k);
-      var ports = g.map(function (r) { return r.rt.kind === 'straight' ? r.rt.x : r.rt.exitX; });
+      var ports = g.map(function (r) { return r.rt.x1; });
       if (new Set(ports).size !== ports.length) problems.push('shared bottom port in driver ' + k);
+      var byPort = g.slice().sort(function (p, q) { return p.rt.x1 - q.rt.x1; });
+      var byChild = g.slice().sort(function (p, q) {
+        return (p.rt.child.x + p.rt.child.w / 2) - (q.rt.child.x + q.rt.child.w / 2);
+      });
+      for (var i = 0; i < g.length; i++) {
+        if (byPort[i].rt.child.id !== byChild[i].rt.child.id) { problems.push('fan crossing in driver ' + k); break; }
+      }
     });
     // no routed segment may pierce a box other than its own endpoints
     routed.forEach(function (r) {
       routeSegs(r.rt).forEach(function (sg) {
         d.nodes.forEach(function (n) {
           if (n === r.rt.drv || n === r.rt.child) return;
-          if (segHitsRect(sg[0], sg[1], sg[2], sg[3], n)) {
+          if (S.segHitsBox(sg[0], sg[1], sg[2], sg[3], n, 2)) {
             problems.push((r.e.label || '?') + ' pierces ' + n.title);
           }
         });
@@ -524,20 +512,28 @@ section('edge routing (vertical-first, no overlaps)');
 
   var samp = audit(readSample(), 'embedded sample', 4);
   var joinRouted = samp.d.edges.some(function (e, i) { return e.kind === 'join' && samp.routes[i]; });
-  ok(!joinRouted, 'join edges are not lane-routed (stay straight)');
-  var straights = samp.routed.filter(function (r) { return r.rt.kind === 'straight'; });
-  var detours = samp.routed.filter(function (r) { return r.rt.kind === 'detour'; });
-  ok(straights.length === 1, 'sample: first apply drops straight (got ' + straights.length + ')');
-  ok(detours.length === 3, 'sample: deeper applies detour around the stack (got ' + detours.length + ')');
-  var s0 = straights[0].rt;
-  ok(s0.x > s0.drv.x && s0.x < s0.drv.x + s0.drv.w, 'straight port sits on the driver bottom');
-  ok(s0.y1 === s0.drv.y + s0.drv.h && s0.y2 === s0.child.y, 'straight spans driver bottom to child top');
-  var d0 = detours[0].rt;
-  ok(d0.side === 'L' && d0.laneX < d0.drv.x, 'detour lane sits left of the box column');
-  ok(d0.exitX >= d0.drv.x && d0.exitX <= d0.drv.x + d0.drv.w, 'detour exit port on driver bottom');
-  ok(d0.entryX >= d0.child.x && d0.entryX <= d0.child.x + d0.child.w, 'detour entry port on child top');
-  ok(d0.turnY1 > d0.y1 && d0.turnY1 < d0.y2 && d0.turnY2 > d0.turnY1 && d0.turnY2 < d0.y2,
-    'detour turns sit between driver and child');
+  ok(!joinRouted, 'join edges are not fan-routed (stay straight)');
+  var fans = samp.routed.filter(function (r) { return r.rt.kind === 'fan'; });
+  var elbows = samp.routed.filter(function (r) { return r.rt.kind === 'elbow'; });
+  ok(fans.length === 4, 'sample: all 4 applies/subqueries fan out as diagonals (got ' + fans.length + ')');
+  ok(elbows.length === 0, 'sample: clear band needs no elbows (got ' + elbows.length + ')');
+  var f0 = fans[0].rt;
+  ok(f0.x1 >= f0.drv.x && f0.x1 <= f0.drv.x + f0.drv.w, 'fan port sits on the driver bottom');
+  ok(f0.y1 === f0.drv.y + f0.drv.h, 'fan leaves the driver bottom edge');
+  ok(f0.y2 === f0.child.y, 'fan enters the child top edge');
+  ok(f0.x2 === f0.child.x + f0.child.w / 2, 'fan lands on the child top centre');
+  // the children themselves must be fanned out in one spread row, not a single file
+  var kids = [];
+  samp.routed.forEach(function (r) { if (kids.indexOf(r.rt.child) < 0) kids.push(r.rt.child); });
+  ok(kids.every(function (k) { return k.y === kids[0].y; }), 'sample: children fan in one row (same y)');
+  var byX = kids.slice().sort(function (a, b) { return a.x - b.x; });
+  var noOv = true;
+  for (var i = 0; i < byX.length - 1; i++) {
+    if (byX[i].x + byX[i].w > byX[i + 1].x) noOv = false;
+  }
+  ok(noOv, 'sample: fanned children do not overlap');
+  ok(byX[byX.length - 1].x - byX[0].x > 600,
+    'sample: children spread wide (span ' + (byX[byX.length - 1].x - byX[0].x) + 'px), not in a line');
   audit(APPLY_SRC, 'applies fixture', 2);
   audit(SUBQ_SRC, 'subqueries fixture', 0);
   audit(JOIN_SRC, 'joins fixture', 0);
