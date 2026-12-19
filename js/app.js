@@ -102,7 +102,6 @@
           state.selectedNodeId = null;
         }
       }
-      saveDraft();
     } catch (err) {
       el.status.textContent = 'Parse error: ' + err.message;
       el.diagram.innerHTML = '<div class="diagram-error">Could not parse this script: ' + esc(err.message) + '</div>';
@@ -114,21 +113,10 @@
       el.sql.value = S.formatSQL(el.sql.value);
       clearHighlight();
       syncScroll();
-      saveDraft();
       el.status.textContent = 'SQL formatted (keywords uppercased, indented). Press Parse / Render to refresh the diagram.';
     } catch (err) {
       el.status.textContent = 'Format error: ' + err.message;
     }
-  }
-
-  /* ---------------- draft persistence ---------------- */
-
-  var DRAFT_KEY = 'sqlviz.draft.v1';
-  function saveDraft() {
-    try { localStorage.setItem(DRAFT_KEY, el.sql.value); } catch (e) { /* ignore */ }
-  }
-  function loadDraft() {
-    try { return localStorage.getItem(DRAFT_KEY); } catch (e) { return null; }
   }
 
   /* ---------------- overlay scroll sync ---------------- */
@@ -185,13 +173,11 @@
         el.sql.value = samples[name];
         clearHighlight();
         doRender();
-        saveDraft();
       }
     });
 
     el.sql.addEventListener('input', function () {
       clearHighlight(); // offsets are stale after edits
-      saveDraft();
       if (liveTimer) clearTimeout(liveTimer);
       liveTimer = setTimeout(function () {
         liveTimer = null;
@@ -231,12 +217,9 @@
     });
     splitter.addEventListener('pointerup', function () { draggingSplit = false; });
 
-    // restore draft or first sample
-    var draft = loadDraft();
+    // default text: the first embedded sample loads when the page opens
     var sampleNames = Object.keys(samples);
-    if (draft && draft.trim()) {
-      el.sql.value = draft;
-    } else if (sampleNames.length) {
+    if (sampleNames.length) {
       el.sql.value = samples[sampleNames[0]];
       el.sampleSelect.value = sampleNames[0];
     }

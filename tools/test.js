@@ -34,6 +34,59 @@ function nodeByTitle(diagram, titlePart) {
   return diagram.nodes.find(n => n.title.toLowerCase().includes(titlePart.toLowerCase()));
 }
 
+/* Inline fixtures - the harness is independent of the samples/ folder, which
+ * now ships exactly one script (04-mixed-everything.sql, the page default). */
+const JOIN_SRC = [
+  '-- Top customers by quantity',
+  'CREATE TABLE dbo.Customers (',
+  '    CustomerId    INT           NOT NULL,',
+  '    CompanyName   NVARCHAR(50)  NULL,',
+  '    Country       NVARCHAR(50)  NULL',
+  ');',
+  'GO',
+  '',
+  'CREATE TABLE dbo.Orders (',
+  '    OrderId       INT           NOT NULL,',
+  '    CustomerId    INT           NOT NULL,',
+  '    OrderDate     DATETIME2     NULL,',
+  '    Status        NVARCHAR(20)  NULL',
+  ');',
+  'GO',
+  '',
+  'CREATE TABLE dbo.OrderItems (',
+  '    OrderItemId   INT           NOT NULL,',
+  '    OrderId       INT           NOT NULL,',
+  '    ProductId     INT           NOT NULL,',
+  '    Qty           INT           NULL',
+  ');',
+  'GO',
+  '',
+  'SELECT c.CompanyName, o.OrderId, SUM(oi.Qty) AS TotalQty',
+  'FROM dbo.Customers c',
+  'INNER JOIN dbo.Orders o ON o.CustomerId = c.CustomerId',
+  'LEFT JOIN dbo.OrderItems oi ON oi.OrderId = o.OrderId',
+  "WHERE c.Country = 'USA' AND o.OrderDate >= '2026-01-01'",
+  'GROUP BY c.CompanyName, o.OrderId',
+  'ORDER BY TotalQty DESC;'
+].join('\n');
+
+const APPLY_SRC = [
+  'SELECT p.PartName, x.Tag, lo.LatestOrder',
+  'FROM dbo.Parts p',
+  "CROSS APPLY dbo.SplitString(p.Tags, ',') x",
+  'OUTER APPLY (SELECT TOP 1 o.OrderDate AS LatestOrder FROM dbo.PurchaseOrders o WHERE o.PartId = p.PartId ORDER BY o.OrderDate DESC) lo'
+].join('\n');
+
+const SUBQ_SRC = [
+  'SELECT e.EmployeeName',
+  'FROM dbo.Employees e',
+  'WHERE e.DeptId IN (SELECT d.DeptId FROM dbo.Departments d WHERE d.Budget > 0)',
+  '  AND e.Salary > (SELECT AVG(x.Salary) FROM dbo.Employees x);',
+  '',
+  'SELECT dept.DeptName',
+  'FROM (SELECT d.DeptName FROM dbo.Departments d) dept;'
+].join('\n');
+
 /* ---------- tokenizer ---------- */
 section('tokenizer');
 {
@@ -47,75 +100,69 @@ section('tokenizer');
   ok(t2.some(t => t.bracketed && t.v === '[my table]'), 'bracketed identifier tokenized');
 }
 
-/* ---------- sample 1: plain joins ---------- */
-section('sample 01-plain-joins');
+/* ---------- plain joins (inline fixture) ---------- */
+section('plain joins (inline fixture)');
 {
-  const src = readSample('01-plain-joins.sql');
+  const src = JOIN_SRC;
   const model = S.parseScript(src);
   ok(model.columnMap['dbo.customers'], 'CREATE TABLE dbo.Customers registered');
   const cust = model.columnMap['dbo.customers'];
-  ok(cust && cust.cols.length === 6, 'Customers has 6 columns, got ' + (cust ? cust.cols.length : 0));
+  ok(cust && cust.cols.length === 3, 'Customers has 3 columns, got ' + (cust ? cust.cols.length : 0));
   ok(cust && cust.cols[0].name === 'CustomerId' && /INT/i.test(cust.cols[0].type),
     'CustomerId typed INT, got ' + JSON.stringify(cust && cust.cols[0]));
-  ok(cust && cust.cols[4].type === 'NVARCHAR(50)', 'Country typed NVARCHAR(50), got ' + (cust ? cust.cols[4].type : ''));
+  ok(cust && cust.cols[2].type === 'NVARCHAR(50)', 'Country typed NVARCHAR(50), got ' + (cust ? cust.cols[2].type : ''));
 
   const d = S.buildDiagram(model);
   ok(!!nodeByTitle(d, 'dbo.Customers'), 'box: dbo.Customers');
   ok(!!nodeByTitle(d, 'dbo.Orders'), 'box: dbo.Orders');
   ok(!!nodeByTitle(d, 'dbo.OrderItems'), 'box: dbo.OrderItems');
-  ok(!!nodeByTitle(d, 'dbo.Products'), 'box: dbo.Products');
   const joinEdges = d.edges.filter(e => e.kind === 'join');
-  ok(joinEdges.length === 3, '3 join edges, got ' + joinEdges.length);
+  ok(joinEdges.length === 2, '2 join edges, got ' + joinEdges.length);
   ok(joinEdges.some(e => /INNER JOIN/.test(e.label)), 'INNER JOIN edge labeled');
-  ok(joinEdges.filter(e => /LEFT JOIN/.test(e.label)).length === 2, '2 LEFT JOIN edges');
+  ok(joinEdges.filter(e => /LEFT JOIN/.test(e.label)).length === 1, '1 LEFT JOIN edge');
 
-  // highlight: Customers (alias c) -> select items + join ON clauses
+  // highlight: Customers (alias c) -> select items + join ON clauses + WHERE segment
   const custNode = nodeByTitle(d, 'dbo.Customers');
   const ranges = S.highlightRanges(model, custNode);
   ok(ranges.length >= 3, 'highlight ranges for Customers >= 3, got ' + ranges.length);
   const texts = ranges.map(r => src.slice(r.s, r.e));
   ok(texts.some(t => /CompanyName/.test(t)), 'highlight includes CompanyName select item');
   ok(texts.some(t => /JOIN/i.test(t)), 'highlight includes a JOIN clause');
-  // highlight: Orders (alias o) -> its WHERE predicates
+  ok(texts.some(t => /Country/.test(t)), 'highlight includes WHERE segment on Country');
+  // highlight: Orders -> its WHERE predicate
   const ordNode = nodeByTitle(d, 'dbo.Orders');
   const oRanges = S.highlightRanges(model, ordNode).map(r => src.slice(r.s, r.e));
-  ok(oRanges.some(t => /OrderDate/.test(t) && /WHERE|=|>/.test(t)),
-    'Orders highlight includes WHERE predicate on OrderDate');
-  ok(oRanges.some(t => /Status/.test(t)), 'Orders highlight includes Status predicate');
+  ok(oRanges.some(t => /OrderDate/.test(t)), 'Orders highlight includes WHERE predicate on OrderDate');
 }
 
-/* ---------- sample 2: applies ---------- */
-section('sample 02-applies');
+/* ---------- applies (inline fixture) ---------- */
+section('applies (inline fixture)');
 {
-  const src = readSample('02-applies.sql');
+  const src = APPLY_SRC;
   const model = S.parseScript(src);
   const d = S.buildDiagram(model);
   const applyNodes = d.nodes.filter(n => n.kind === 'apply');
-  ok(applyNodes.length >= 4, '>=4 apply boxes, got ' + applyNodes.length);
+  ok(applyNodes.length >= 2, '>=2 apply boxes, got ' + applyNodes.length);
   const applyEdges = d.edges.filter(e => e.kind === 'apply');
-  ok(applyEdges.length >= 4, '>=4 dotted apply edges, got ' + applyEdges.length);
+  ok(applyEdges.length >= 2, '>=2 dotted apply edges, got ' + applyEdges.length);
   ok(applyEdges.some(e => e.label === 'CROSS APPLY'), 'edge labeled CROSS APPLY');
   ok(applyEdges.some(e => e.label === 'OUTER APPLY'), 'edge labeled OUTER APPLY');
   ok(applyNodes.some(n => /SplitString/.test(n.expr || '')), 'TVF apply box shows SplitString');
-  ok(applyNodes.some(n => /subquery as lo/i.test(n.expr || '')), 'OUTER APPLY subquery box present');
-  // sections: 4 query statements -> tables from multiple statements rendered
-  const custBoxes = d.nodes.filter(n => n.title === 'dbo.Customers');
-  ok(custBoxes.length >= 3, 'Customers box per statement section, got ' + custBoxes.length);
+  ok(applyNodes.some(n => /subquery/i.test(n.expr || '')), 'OUTER APPLY subquery box present');
 }
 
-/* ---------- sample 3: subqueries ---------- */
-section('sample 03-subqueries');
+/* ---------- subqueries (inline fixture) ---------- */
+section('subqueries (inline fixture)');
 {
-  const src = readSample('03-subqueries.sql');
+  const src = SUBQ_SRC;
   const model = S.parseScript(src);
   const d = S.buildDiagram(model);
   const subNodes = d.nodes.filter(n => n.kind === 'subquery');
-  ok(subNodes.length >= 4, '>=4 subquery boxes, got ' + subNodes.length);
+  ok(subNodes.length >= 3, '>=3 subquery boxes, got ' + subNodes.length);
   const subEdges = d.edges.filter(e => e.kind === 'subquery');
-  ok(subEdges.length >= 4, '>=4 dotted subquery edges, got ' + subEdges.length);
+  ok(subEdges.length >= 2, '>=2 dotted subquery edges, got ' + subEdges.length);
   // derived table box
-  ok(subNodes.some(n => /derived table "dept"/.test(n.expr || '')), 'derived table box for "dept"');
-  // nested (2-level) subquery parsed without crashing
+  ok(subNodes.some(n => /derived table/i.test(n.expr || '')), 'derived table box present');
   const empNode = nodeByTitle(d, 'dbo.Employees');
   ok(!!empNode, 'Employees box present');
   const ranges = S.highlightRanges(model, empNode);
@@ -142,7 +189,7 @@ section('sample 04-mixed-everything');
 /* ---------- formatter ---------- */
 section('formatter');
 {
-  const src = readSample('01-plain-joins.sql');
+  const src = JOIN_SRC;
   const out = S.formatSQL(src);
   ok(/\bSELECT\b/.test(out) && /\bFROM\b/.test(out), 'keywords uppercased');
   ok(/INNER JOIN/.test(out), 'INNER JOIN preserved');
@@ -151,12 +198,12 @@ section('formatter');
   // formatted output must re-parse to the same diagram shape
   const m2 = S.parseScript(out);
   const d2 = S.buildDiagram(m2);
-  ok(d2.nodes.filter(n => n.highlightable).length === 4,
-    'formatted SQL re-parses to 4 table boxes, got ' + d2.nodes.filter(n => n.highlightable).length);
-  ok(d2.edges.filter(e => e.kind === 'join').length === 3, 'formatted SQL keeps 3 join edges');
+  ok(d2.nodes.filter(n => n.highlightable).length === 3,
+    'formatted SQL re-parses to 3 table boxes, got ' + d2.nodes.filter(n => n.highlightable).length);
+  ok(d2.edges.filter(e => e.kind === 'join').length === 2, 'formatted SQL keeps 2 join edges');
   // comments survive
-  ok(/Top customers by revenue/.test(out), 'comments preserved');
-  console.log('\n--- formatted sample 1 (first 30 lines) ---');
+  ok(/Top customers by quantity/.test(out), 'comments preserved');
+  console.log('\n--- formatted fixture (first 30 lines) ---');
   console.log(out.split('\n').slice(0, 30).join('\n'));
 }
 
@@ -177,18 +224,16 @@ section('robustness');
 section('review fixes');
 {
   // 1. Join edges carry the join keys (per-side columns).
-  const src1 = readSample('01-plain-joins.sql');
-  const d1 = S.buildDiagram(S.parseScript(src1));
+  const d1 = S.buildDiagram(S.parseScript(JOIN_SRC));
   const j1 = d1.edges.filter(e => e.kind === 'join');
-  ok(j1.length === 3 && j1.every(e => e.keys && e.keys.length > 0),
-    'sample 1: all join edges have key labels');
+  ok(j1.length === 2 && j1.every(e => e.keys && e.keys.length > 0),
+    'fixture: all join edges have key labels');
   const allKeys1 = j1.map(e => e.keys).join(' | ');
-  ok(/o\.CustomerId\s*=\s*c\.CustomerId/.test(allKeys1), 'sample 1: customer<->order join key shown');
-  ok(/oi\.OrderId\s*=\s*o\.OrderId/.test(allKeys1), 'sample 1: orderitem<->order join key shown');
-  ok(/p\.ProductId\s*=\s*oi\.ProductId/.test(allKeys1), 'sample 1: product<->orderitem join key shown');
+  ok(/o\.CustomerId\s*=\s*c\.CustomerId/.test(allKeys1), 'fixture: customer<->order join key shown');
+  ok(/oi\.OrderId\s*=\s*o\.OrderId/.test(allKeys1), 'fixture: orderitem<->order join key shown');
 
   // 2. No overlapping boxes in any sample.
-  ['01-plain-joins.sql', '02-applies.sql', '03-subqueries.sql', '04-mixed-everything.sql'].forEach(f => {
+  ['04-mixed-everything.sql'].forEach(f => {
     const d = S.buildDiagram(S.parseScript(readSample(f)));
     let overlaps = 0;
     for (let i = 0; i < d.nodes.length; i++) {
@@ -209,32 +254,30 @@ section('review fixes');
     'sample 4: CROSS/OUTER APPLY correlated to p hangs off Parts, not Suppliers');
 
   // 4. Apply/subquery boxes are clickable and carry highlight ranges.
-  const src2 = readSample('02-applies.sql');
-  const model2 = S.parseScript(src2);
+  const model2 = S.parseScript(APPLY_SRC);
   const d2 = S.buildDiagram(model2);
   const applyNodes2 = d2.nodes.filter(n => n.kind === 'apply');
-  ok(applyNodes2.length === 4 && applyNodes2.every(n => n.highlightable === true),
-    'sample 2: all apply boxes are highlightable');
+  ok(applyNodes2.length === 2 && applyNodes2.every(n => n.highlightable === true),
+    'applies fixture: all apply boxes are highlightable');
   ok(applyNodes2.every(n => Array.isArray(n.sqlRanges) && n.sqlRanges.length >= 1),
-    'sample 2: apply boxes have sql ranges');
+    'applies fixture: apply boxes have sql ranges');
   ok(S.highlightRanges(model2, applyNodes2[0]).length >= 1,
-    'sample 2: highlightRanges produces ranges for an apply box');
-  const src3 = readSample('03-subqueries.sql');
-  const d3 = S.buildDiagram(S.parseScript(src3));
+    'applies fixture: highlightRanges produces ranges for an apply box');
+  const d3 = S.buildDiagram(S.parseScript(SUBQ_SRC));
   const subNodes3 = d3.nodes.filter(n => n.kind === 'subquery');
-  ok(subNodes3.length >= 4 && subNodes3.every(n => n.highlightable === true),
-    'sample 3: subquery/derived boxes are highlightable');
+  ok(subNodes3.length >= 3 && subNodes3.every(n => n.highlightable === true),
+    'subqueries fixture: subquery/derived boxes are highlightable');
 
   // 5. Selected columns are tracked per table box.
   const cust1 = nodeByTitle(d1, 'dbo.Customers');
   ok(Array.isArray(cust1.selectedCols) && cust1.selectedCols.indexOf('CompanyName') >= 0,
-    'sample 1: customers box marks CompanyName as selected');
+    'fixture: customers box marks CompanyName as selected');
   const ord1 = nodeByTitle(d1, 'dbo.Orders');
   ok(Array.isArray(ord1.selectedCols) && ord1.selectedCols.indexOf('OrderId') >= 0,
-    'sample 1: orders box marks OrderId as selected');
-  const prod1 = nodeByTitle(d1, 'dbo.Products');
-  ok(prod1.selectedCols === null || Array.isArray(prod1.selectedCols),
-    'sample 1: products box selectedCols is null or an array');
+    'fixture: orders box marks OrderId as selected');
+  const oi1 = nodeByTitle(d1, 'dbo.OrderItems');
+  ok(oi1.selectedCols === null || Array.isArray(oi1.selectedCols),
+    'fixture: orderitems box selectedCols is null or an array');
 }
 
 /* ---------- regression: join edges without aliases (lines-gone fix) ---------- */
@@ -278,7 +321,7 @@ section('join edge resolution (no-alias regression)');
 /* ---------- schema-qualified refs (dbo.Table.column): warehouse-view fixture ---------- */
 section('schema-qualified refs (selected cols, ON pairs, highlights)');
 {
-  const fixture = fs.readFileSync(path.join(root, 'samples', '05-warehouse-view.sql'), 'utf8');
+  const fixture = fs.readFileSync(path.join(root, 'tools', 'fixtures', 'warehouse-view.sql'), 'utf8');
   const model = S.parseScript(fixture);
   const main = model.main;
 

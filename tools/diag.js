@@ -11,7 +11,7 @@ load('js/formatter.js');
 load('js/diagram.js');
 const S = globalThis.SQVIZ;
 
-const samples = ['01-plain-joins', '02-applies', '03-subqueries', '04-mixed-everything', '05-warehouse-view'];
+const samples = fs.readdirSync(path.join(root, 'samples')).filter(f => f.endsWith('.sql')).map(f => f.replace(/\.sql$/, ''));
 for (const s of samples) {
   const src = fs.readFileSync(path.join(root, 'samples', s + '.sql'), 'utf8');
   const model = S.parseScript(src);

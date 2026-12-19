@@ -1,8 +1,8 @@
 -- ============================================================
--- Sample 5: anonymized fixture. Structure preserved from a complex
--- view query; every table/column name replaced with fictitious
--- warehouse/inventory terminology. LOCAL-ONLY - do not commit
--- or publish anywhere.
+-- Test fixture (tools/fixtures/): anonymized. Structure preserved from a
+-- complex view query; every table/column name replaced with fictitious
+-- warehouse/inventory terminology. Used only by tools/test.js; not a
+-- user-facing sample.
 -- Exercises: schema-qualified names (dbo.Table.column), space-before-dot
 -- (t .item_id), chained INNER JOINs, OUTER APPLY with correlated subquery,
 -- UNION branch, string-concat expressions.
