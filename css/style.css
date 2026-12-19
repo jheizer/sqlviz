@@ -81,6 +81,14 @@ button:active { transform: translateY(1px); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
+#gh-link {
+  margin-left: 2px;
+  display: inline-flex; align-items: center;
+  color: var(--text-dim);
+}
+#gh-link:hover, #gh-link:focus { color: var(--text); }
+#gh-link svg { display: block; fill: currentColor; }
+
 /* ---------- main split ---------- */
 
 main { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }

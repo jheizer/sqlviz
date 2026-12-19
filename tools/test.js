@@ -390,6 +390,21 @@ section('zoom helpers');
   ok(S.getZoom() === 1, 'default zoom is 1, got ' + S.getZoom());
 }
 
+/* ---------- header github link ---------- */
+section('github header link');
+{
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const i = html.indexOf('id="gh-link"');
+  ok(i >= 0, 'index.html contains the #gh-link anchor');
+  if (i >= 0) {
+    const tag = html.slice(Math.max(0, i - 200), i + 500);
+    ok(tag.includes('https://github.com/jheizer/sqlviz'), 'gh-link href points at jheizer/sqlviz');
+    ok(tag.includes('target="_blank"'), 'gh-link opens in a new tab');
+    ok(tag.includes('<svg'), 'gh-link carries an inline SVG GitHub mark');
+    ok(html.indexOf('id="status"') < i, 'gh-link sits after #status, at the far right of the toolbar');
+  }
+}
+
 console.log('\n================');
 console.log('PASSED: ' + passed + '   FAILED: ' + failed);
 process.exit(failed ? 1 : 0);

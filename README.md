@@ -40,6 +40,8 @@ ever leaves the page; box positions persist in `localStorage` only.
 - **Selected columns** — in each table box, columns that appear in the SELECT
   list are shown in the accent color.
 - **Dark theme** throughout.
+- **Source link** — GitHub mark at the top-right of the toolbar links to the
+  project repository (opens in a new tab).
 - **Click-to-highlight** — clicking ANY box (table, view, APPLY, subquery)
   highlights its SQL text (SELECT list entries, WHERE predicates, JOIN/ON
   clauses; for APPLY/subquery boxes, the whole clause or subquery) with a
@@ -59,7 +61,7 @@ not user-facing samples).
 ## Dev / tests
 
 ```
-node tools/test.js        # 90 assertions: tokenizer, parser, diagram builder, highlighter, formatter, robustness, review-fix regressions, zoom helpers
+node tools/test.js        # 95 assertions: tokenizer, parser, diagram builder, highlighter, formatter, robustness, review-fix regressions, zoom helpers, github header link
 node tools/gen-samples.js # regenerate js/samples.js from samples/*.sql
 ```
 
