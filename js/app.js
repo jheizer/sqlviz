@@ -1,4 +1,5 @@
-/* SQL Viz — app wiring: toolbar, panes, samples, highlight overlay. */
+/* SQL Viz — app wiring: toolbar, panes, samples, highlight overlay,
+ * tier-1 syntax-error marks (red) + issue badge. */
 (function (root) {
   'use strict';
 
@@ -15,24 +16,75 @@
 
   var liveTimer = null;
 
+  // tier-1 lexer errors as paint ranges: {s, e, cls:'err', title}
+  var errorRanges = [];
+
   function esc(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   function $(id) { return document.getElementById(id); }
 
-  /* ---------------- highlight (ranges come from parser.js) ---------------- */
+  /* ------- highlight + error overlay (ranges: parser.js / tokenizer.js) ------- */
+
+  /* Merge gold highlight ranges and red error ranges into non-overlapping
+   * marked segments (on overlap the error wins). Uncovered gaps stay plain
+   * text — paintHighlight fills them in. */
+  function mergeRanges(a, b) {
+    var all = a.concat(b);
+    if (!all.length) return [];
+    var pts = [];
+    all.forEach(function (r) {
+      if (pts.indexOf(r.s) < 0) pts.push(r.s);
+      if (pts.indexOf(r.e) < 0) pts.push(r.e);
+    });
+    pts.sort(function (x, y) { return x - y; });
+    var out = [];
+    for (var i = 0; i + 1 < pts.length; i++) {
+      var p = pts[i], q = pts[i + 1];
+      var covering = all.filter(function (r) { return r.s <= p && r.e >= q; });
+      if (!covering.length) continue; // gap between marks -> plain text
+      var cls = 'hl', title = '';
+      for (var ci = 0; ci < covering.length; ci++) {
+        if (covering[ci].cls === 'err') { cls = 'err'; title = covering[ci].title || ''; break; }
+        if (!title && covering[ci].title) title = covering[ci].title;
+      }
+      var last = out[out.length - 1];
+      if (last && last.e === p && last.cls === cls) last.e = q; // merge contiguous
+      else out.push({ s: p, e: q, cls: cls, title: title });
+    }
+    return out;
+  }
 
   function paintHighlight(src, ranges) {
     var html = '';
     var pos = 0;
     ranges.forEach(function (r) {
-      html += esc(src.slice(pos, r.s));
-      html += '<mark>' + esc(src.slice(r.s, r.e)) + '</mark>';
+      if (r.s > pos) html += esc(src.slice(pos, r.s));
+      var seg = esc(src.slice(r.s, r.e));
+      if (r.cls === 'err') {
+        html += '<mark class="err" title="' + esc(r.title || '') + '">' + seg + '</mark>';
+      } else {
+        html += '<mark>' + seg + '</mark>';
+      }
       pos = r.e;
     });
     html += esc(src.slice(pos));
     el.hlInner.innerHTML = html + '\n';
+  }
+
+  function currentGoldRanges() {
+    if (!state.model || !state.selectedNodeId || !state.diagram) return [];
+    var node = null;
+    state.diagram.nodes.forEach(function (n) { if (n.id === state.selectedNodeId) node = n; });
+    return node ? S.highlightRanges(state.model, node) : [];
+  }
+
+  function repaint() {
+    if (!state.model) { el.hlInner.innerHTML = ''; return; }
+    paintHighlight(state.model.src, mergeRanges(currentGoldRanges(), errorRanges));
   }
 
   function clearHighlight() {
@@ -40,11 +92,32 @@
     else el.hlInner.innerHTML = '';
   }
 
+  // map lexer {s,e,msg} to paint ranges with line-numbered tooltips
+  function errorRangesFrom(src, rawErrors) {
+    return (rawErrors || []).map(function (er) {
+      var line = src.slice(0, er.s).split('\n').length;
+      return { s: er.s, e: er.e, cls: 'err', title: 'line ' + line + ': ' + er.msg };
+    });
+  }
+
+  function updateErrBadge() {
+    var badge = $('err-badge');
+    if (!badge) return;
+    if (!errorRanges.length) { badge.hidden = true; return; }
+    badge.hidden = false;
+    badge.textContent = '\u26A0 ' + errorRanges.length;
+    var sorted = errorRanges.slice().sort(function (a, b) { return a.s - b.s; });
+    var lines = sorted.slice(0, 8).map(function (r) { return '\u2022 ' + r.title; });
+    if (sorted.length > 8) lines.push('\u2022 and ' + (sorted.length - 8) + ' more');
+    badge.title = sorted.length + ' syntax issue' + (sorted.length === 1 ? '' : 's') +
+      ' (click to jump to the first):\n' + lines.join('\n');
+  }
+
   function highlightNode(node, noScroll) {
     if (!state.model) return;
     state.selectedNodeId = node.id;
     var ranges = S.highlightRanges(state.model, node);
-    paintHighlight(state.model.src, ranges);
+    repaint(); // gold + red error marks together
     // visually mark selected box
     if (state.rendered && state.rendered.nodeEls) {
       Object.keys(state.rendered.nodeEls).forEach(function (id) {
@@ -56,9 +129,9 @@
         ' for ' + node.title + (node.alias ? ' (' + node.alias + ')' : '')
       : 'No SQL regions found for ' + node.title + (node.alias ? ' (' + node.alias + ')' : '');
     el.status.textContent = status;
-    // scroll SQL pane to first highlight (skipped for live re-renders)
+    // scroll SQL pane to first gold highlight (skipped for live re-renders)
     if (!noScroll) {
-      var mark = el.hlInner.querySelector('mark');
+      var mark = el.hlInner.querySelector('mark:not(.err)');
       if (mark) {
         var top = mark.offsetTop - 70;
         el.sql.scrollTop = Math.max(0, top);
@@ -73,6 +146,8 @@
     var text = el.sql.value;
     try {
       state.model = S.parseScript(text);
+      errorRanges = errorRangesFrom(text, state.model.errors);
+      updateErrBadge();
       state.diagram = S.buildDiagram(state.model);
       state.rendered = S.renderDiagram(el.diagram, state.model, state.diagram, {
         onNodeClick: highlightNode
@@ -91,7 +166,7 @@
       }
       el.status.textContent = msg + (live ? ' · live' : '');
       var keepId = state.selectedNodeId;
-      clearHighlight();
+      repaint();
       if (keepId) {
         var keepNode = null;
         state.diagram.nodes.forEach(function (n) { if (n.id === keepId) keepNode = n; });
@@ -103,6 +178,8 @@
         }
       }
     } catch (err) {
+      errorRanges = [];
+      updateErrBadge();
       el.status.textContent = 'Parse error: ' + err.message;
       el.diagram.innerHTML = '<div class="diagram-error">Could not parse this script: ' + esc(err.message) + '</div>';
     }
@@ -111,7 +188,11 @@
   function doFormat() {
     try {
       el.sql.value = S.formatSQL(el.sql.value);
-      clearHighlight();
+      // lexer errors are offset-based only: refresh against the new text;
+      // gold highlights stay cleared (their ranges belong to the old text)
+      errorRanges = errorRangesFrom(el.sql.value, S.tokenize(el.sql.value).errors);
+      updateErrBadge();
+      paintHighlight(el.sql.value, mergeRanges([], errorRanges));
       syncScroll();
       el.status.textContent = 'SQL formatted (keywords uppercased, indented). Press Parse / Render to refresh the diagram.';
     } catch (err) {
@@ -144,6 +225,13 @@
       }
       el.status.textContent = 'Layout reset.';
     });
+    $('err-badge').addEventListener('click', function () {
+      var mark = el.hlInner.querySelector('mark.err');
+      if (mark) {
+        el.sql.scrollTop = Math.max(0, mark.offsetTop - 70);
+        syncScroll();
+      }
+    });
 
     // diagram zoom: toolbar buttons + Ctrl/Cmd+wheel anchored at the cursor
     var pane = el.diagram.parentElement; // #diagram-pane is the scroll container
@@ -163,7 +251,7 @@
     var samples = S.SAMPLES || {};
 
     el.sql.addEventListener('input', function () {
-      clearHighlight(); // offsets are stale after edits
+      clearHighlight(); // offsets are stale after edits; fresh errors land with the debounced re-render
       if (liveTimer) clearTimeout(liveTimer);
       liveTimer = setTimeout(function () {
         liveTimer = null;

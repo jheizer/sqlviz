@@ -1,6 +1,15 @@
 /* SQL Viz — T-SQL tokenizer (browser-global, no deps).
  * Emits tokens with absolute character offsets so the parser and the
  * highlighter can map back into the original text.
+ *
+ * Tier-1 syntax errors: the lexer pass also collects "broken under any
+ * dialect" problems — unterminated strings / quoted identifiers / bracketed
+ * identifiers / block comments and unbalanced parens & brackets — as
+ * `tokens.errors`: [{s, e, msg}] with offsets into src. Attached as a
+ * property on the returned array; significant() drops it and the parser
+ * reads it before filtering. Grammar-level diagnostics are deliberately
+ * out of scope (tier 2/3): syntax the subset parser doesn't model stays
+ * silently skipped, never red.
  */
 (function (root) {
   'use strict';
@@ -19,8 +28,17 @@
 
   function tokenize(src) {
     var tokens = [];
+    var errors = [];
+    var parenStack = [];
     var i = 0;
     var n = src.length;
+
+    // Cap an unterminated token's highlight span at end of line so one bad
+    // quote doesn't paint the rest of a long script red.
+    function errEnd(from) {
+      var eol = src.indexOf('\n', from);
+      return eol < 0 ? n : eol;
+    }
 
     while (i < n) {
       var c = src[i];
@@ -45,8 +63,9 @@
 
       // block comment
       if (c === '/' && src[i + 1] === '*') {
-        var end = src.indexOf('*/', i + 2);
-        end = (end < 0) ? n : end + 2;
+        var ce = src.indexOf('*/', i + 2);
+        if (ce < 0) errors.push({ s: i, e: errEnd(i), msg: 'Unterminated block comment' });
+        var end = (ce < 0) ? n : ce + 2;
         tokens.push({ t: 'comment', v: src.slice(i, end), s: i, e: end });
         i = end;
         continue;
@@ -54,43 +73,46 @@
 
       // N'...' unicode string, '...' string, "..." quoted identifier
       if (c === 'N' && src[i + 1] === "'") {
-        var k = i + 2;
+        var k = i + 2, kClosed = false;
         while (k < n) {
           if (src[k] === "'") {
             if (src[k + 1] === "'") { k += 2; continue; }
-            k++; break;
+            k++; kClosed = true; break;
           }
           k++;
         }
+        if (!kClosed) errors.push({ s: i, e: errEnd(i), msg: 'Unterminated string literal' });
         tokens.push({ t: 'string', v: src.slice(i, k), s: i, e: k });
         i = k;
         continue;
       }
       if (c === "'") {
-        var k2 = i + 1;
+        var k2 = i + 1, k2Closed = false;
         while (k2 < n) {
           if (src[k2] === "'") {
             if (src[k2 + 1] === "'") { k2 += 2; continue; }
-            k2++; break;
+            k2++; k2Closed = true; break;
           }
           k2++;
         }
+        if (!k2Closed) errors.push({ s: i, e: errEnd(i), msg: 'Unterminated string literal' });
         tokens.push({ t: 'string', v: src.slice(i, k2), s: i, e: k2 });
         i = k2;
         continue;
       }
       if (c === '"') {
-        var k3 = i + 1;
-        while (k3 < n && src[k3] !== '"') k3++;
-        k3 = Math.min(k3 + 1, n);
+        var qe = src.indexOf('"', i + 1);
+        if (qe < 0) errors.push({ s: i, e: errEnd(i), msg: 'Unterminated quoted identifier' });
+        var k3 = (qe < 0) ? n : qe + 1;
         tokens.push({ t: 'word', v: src.slice(i, k3), s: i, e: k3, quoted: true });
         i = k3;
         continue;
       }
       // [bracketed identifier]
       if (c === '[') {
-        var k4 = src.indexOf(']', i + 1);
-        k4 = (k4 < 0) ? n : k4 + 1;
+        var be = src.indexOf(']', i + 1);
+        if (be < 0) errors.push({ s: i, e: errEnd(i), msg: 'Unterminated [bracketed identifier]' });
+        var k4 = (be < 0) ? n : be + 1;
         tokens.push({ t: 'word', v: src.slice(i, k4), s: i, e: k4, bracketed: true });
         i = k4;
         continue;
@@ -122,10 +144,22 @@
         continue;
       }
 
-      // single-char punctuation / operators
+      // single-char punctuation / operators (+ tier-1 paren/bracket balance)
+      if (c === '(') parenStack.push(i);
+      else if (c === ')') {
+        if (parenStack.length) parenStack.pop();
+        else errors.push({ s: i, e: i + 1, msg: "Unmatched ')'" });
+      } else if (c === ']') {
+        errors.push({ s: i, e: i + 1, msg: "Unmatched ']'" });
+      }
       tokens.push({ t: 'punct', v: c, s: i, e: i + 1 });
       i++;
     }
+    while (parenStack.length) {
+      var po = parenStack.pop();
+      errors.push({ s: po, e: po + 1, msg: "Unclosed '('" });
+    }
+    tokens.errors = errors; // attached property; significant() drops it, parser reads it first
     return tokens;
   }
 
