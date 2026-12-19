@@ -20,11 +20,22 @@
   var SECTION_GAP = 90;   // vertical gap between query sections
   var ORPHAN_COLS = 3;    // columns for the orphan-children grid
 
+  var COLLAPSE_THRESHOLD = 20; // diagram renders >= this many table boxes -> header-only
+
+  // schema-object boxes (the ones that can collapse to their title bar);
+  // apply/subquery boxes carry expressions, never column rows
+  var TABLE_BOX_KINDS = { table: true, view: true, cte: true, tvf: true };
+  function isTableBox(node) {
+    return !!(node && TABLE_BOX_KINDS[node.kind]);
+  }
+
   function esc(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
   function nodeHeight(node) {
+    // collapsed (header-only) table boxes: title bar only, no column rows
+    if (node.collapsed && isTableBox(node)) return HEADER_H;
     if (node.kind === 'apply' || node.kind === 'subquery') {
       var lines = Math.max(1, Math.ceil((node.expr || '').length / 34));
       lines = Math.min(lines, 5);
@@ -36,6 +47,98 @@
                    (node.selectedCols && node.selectedCols.length) || 1;
     var rows = Math.max(1, Math.min(colCount, MAX_ROWS));
     return HEADER_H + 8 + rows * ROW_H + PAD;
+  }
+
+  /* ---------------- per-block layout ----------------
+   * Runs after the collapse decision so box heights are final: tables go
+   * into a grid (PER_ROW per row), apply/subquery children fan out in one
+   * row under their driver box, orphans fill a side grid, and a collision
+   * net guarantees no overlaps. Returns the y where the next query section
+   * starts. */
+  function layoutBlock(plan, nodes, sectionY) {
+    var blockTables = plan.blockTables;
+    var blockChildren = plan.blockChildren;
+    var kidsByDriver = plan.kidsByDriver;
+    var tableRowCount = Math.ceil(blockTables.length / PER_ROW);
+    blockTables.forEach(function (n, idx) {
+      n._col = idx % PER_ROW;
+      n._row = Math.floor(idx / PER_ROW);
+    });
+    var rowHeights = [];
+    var r;
+    for (r = 0; r < tableRowCount; r++) rowHeights[r] = 0;
+    blockTables.forEach(function (t) {
+      var h = t.h;
+      var ks = kidsByDriver[t.id] || [];
+      // children fan out in ONE row under the driver, so the row only grows by
+      // the gap + the tallest child (not the sum of every child's height)
+      if (ks.length) h += CHILD_GAP + Math.max.apply(null, ks.map(function (k) { return k.h; }));
+      if (h > rowHeights[t._row]) rowHeights[t._row] = h;
+    });
+    var rowYs = [];
+    var acc = sectionY;
+    for (r = 0; r < tableRowCount; r++) {
+      rowYs[r] = acc;
+      acc += rowHeights[r] + SECTION_GAP;
+    }
+    blockTables.forEach(function (t) {
+      t.x = 48 + t._col * (NODE_W + COL_GAP);
+      t.y = rowYs[t._row] != null ? rowYs[t._row] : sectionY;
+    });
+    var orphans = kidsByDriver['_orphans'] || [];
+    var contentBottom = acc;
+    if (orphans.length) {
+      var orphanTop = Math.max(acc, sectionY);
+      var colHeights = [];
+      var oc;
+      for (oc = 0; oc < ORPHAN_COLS; oc++) colHeights[oc] = 0;
+      orphans.forEach(function (k, i) {
+        var c = i % ORPHAN_COLS;
+        k.x = 48 + c * (NODE_W + 60);
+        k.y = orphanTop + colHeights[c];
+        colHeights[c] += k.h + CHILD_GAP;
+      });
+      contentBottom = orphanTop + Math.max.apply(null, colHeights);
+    }
+    // fan children out horizontally in one row under their driver (orphans are
+    // placed first so a driver that is itself an orphan child has final coords)
+    Object.keys(kidsByDriver).forEach(function (key) {
+      if (key === '_orphans') return;
+      var drv = null;
+      nodes.forEach(function (n) { if (n.id === key) drv = n; });
+      if (!drv) return;
+      var kids = kidsByDriver[key];
+      var totalW = kids.length * NODE_W + (kids.length - 1) * FAN_GAP;
+      // center the fan under the driver, but keep it on-canvas (never left of 48)
+      var fanLeft = Math.max(48, drv.x + drv.w / 2 - totalW / 2);
+      var y = drv.y + drv.h + CHILD_GAP;
+      kids.forEach(function (k, i) {
+        k.x = fanLeft + i * (NODE_W + FAN_GAP);
+        k.y = y;
+      });
+      var bottom = y + Math.max.apply(null, kids.map(function (k) { return k.h; }));
+      if (bottom > contentBottom) contentBottom = bottom;
+    });
+
+    // --- collision-resolution safety net: guarantee no overlaps ---
+    var sectionNodes = blockTables.slice();
+    blockChildren.forEach(function (ch) { sectionNodes.push(ch.node); });
+    for (var iter = 0; iter < 120; iter++) {
+      var moved = false;
+      for (var i = 0; i < sectionNodes.length; i++) {
+        for (var j2 = i + 1; j2 < sectionNodes.length; j2++) {
+          var a = sectionNodes[i], b = sectionNodes[j2];
+          if (a.x < b.x + b.w && b.x < a.x + a.w &&
+              a.y < b.y + b.h && b.y < a.y + a.h) {
+            b.y = a.y + a.h + 12;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    return contentBottom + SECTION_GAP * 1.5;
   }
 
   /* ---------------- model -> nodes/edges ---------------- */
@@ -116,7 +219,7 @@
       );
     });
 
-    var sectionY = 48;
+    var blockPlans = []; // per-block layout plans; positioned after the collapse decision
 
     blocks.forEach(function (main) {
       var firstTableNode = null;
@@ -343,96 +446,38 @@
         }
       });
 
-      // --- layout: tables in a grid, children stacked under their driver ---
-      var tableRowCount = Math.ceil(blockTables.length / PER_ROW);
-      blockTables.forEach(function (n, idx) {
-        n._col = idx % PER_ROW;
-        n._row = Math.floor(idx / PER_ROW);
-      });
+      // --- capture the layout plan; positioning runs after the collapse
+      //     decision so box heights are final (see layoutBlock) ---
       var kidsByDriver = {};
       blockChildren.forEach(function (ch) {
         var key = ch._driver ? ch._driver.id : '_orphans';
         (kidsByDriver[key] || (kidsByDriver[key] = [])).push(ch.node);
       });
-      var rowHeights = [];
-      var r;
-      for (r = 0; r < tableRowCount; r++) rowHeights[r] = 0;
-      blockTables.forEach(function (t) {
-        var h = t.h;
-        var ks = kidsByDriver[t.id] || [];
-        // children fan out in ONE row under the driver, so the row only grows by
-        // the gap + the tallest child (not the sum of every child's height)
-        if (ks.length) h += CHILD_GAP + Math.max.apply(null, ks.map(function (k) { return k.h; }));
-        if (h > rowHeights[t._row]) rowHeights[t._row] = h;
+      blockPlans.push({
+        blockTables: blockTables,
+        blockChildren: blockChildren,
+        kidsByDriver: kidsByDriver
       });
-      var rowY = [];
-      var acc = sectionY;
-      for (r = 0; r < tableRowCount; r++) {
-        rowY[r] = acc;
-        acc += rowHeights[r] + SECTION_GAP;
-      }
-      blockTables.forEach(function (t) {
-        t.x = 48 + t._col * (NODE_W + COL_GAP);
-        t.y = rowY[t._row] != null ? rowY[t._row] : sectionY;
-      });
-      var orphans = kidsByDriver['_orphans'] || [];
-      var contentBottom = acc;
-      if (orphans.length) {
-        var orphanTop = Math.max(acc, sectionY);
-        var colHeights = [];
-        var oc;
-        for (oc = 0; oc < ORPHAN_COLS; oc++) colHeights[oc] = 0;
-        orphans.forEach(function (k, i) {
-          var c = i % ORPHAN_COLS;
-          k.x = 48 + c * (NODE_W + 60);
-          k.y = orphanTop + colHeights[c];
-          colHeights[c] += k.h + CHILD_GAP;
-        });
-        contentBottom = orphanTop + Math.max.apply(null, colHeights);
-      }
-      // fan children out horizontally in one row under their driver (orphans are
-      // placed first so a driver that is itself an orphan child has final coords)
-      Object.keys(kidsByDriver).forEach(function (key) {
-        if (key === '_orphans') return;
-        var drv = null;
-        nodes.forEach(function (n) { if (n.id === key) drv = n; });
-        if (!drv) return;
-        var kids = kidsByDriver[key];
-        var totalW = kids.length * NODE_W + (kids.length - 1) * FAN_GAP;
-        // center the fan under the driver, but keep it on-canvas (never left of 48)
-        var fanLeft = Math.max(48, drv.x + drv.w / 2 - totalW / 2);
-        var y = drv.y + drv.h + CHILD_GAP;
-        kids.forEach(function (k, i) {
-          k.x = fanLeft + i * (NODE_W + FAN_GAP);
-          k.y = y;
-        });
-        var bottom = y + Math.max.apply(null, kids.map(function (k) { return k.h; }));
-        if (bottom > contentBottom) contentBottom = bottom;
-      });
-
-      // --- collision-resolution safety net: guarantee no overlaps ---
-      var sectionNodes = blockTables.slice();
-      blockChildren.forEach(function (ch) { sectionNodes.push(ch.node); });
-      for (var iter = 0; iter < 120; iter++) {
-        var moved = false;
-        for (var i = 0; i < sectionNodes.length; i++) {
-          for (var j2 = i + 1; j2 < sectionNodes.length; j2++) {
-            var a = sectionNodes[i], b = sectionNodes[j2];
-            if (a.x < b.x + b.w && b.x < a.x + a.w &&
-                a.y < b.y + b.h && b.y < a.y + a.h) {
-              b.y = a.y + a.h + 12;
-              moved = true;
-            }
-          }
-        }
-        if (!moved) break;
-      }
-
-      sectionY = contentBottom + SECTION_GAP * 1.5;
     });
 
+    // --- collapse decision: header-only boxes when the diagram is wide ---
+    var tableBoxes = nodes.filter(isTableBox);
+    var collapsed = tableBoxes.length >= COLLAPSE_THRESHOLD;
+    if (collapsed) {
+      tableBoxes.forEach(function (n) { n.collapsed = true; });
+    }
     nodes.forEach(function (n) { n.h = nodeHeight(n); });
-    return { nodes: nodes, edges: edges };
+
+    // --- layout with final (possibly collapsed) box heights ---
+    var layoutY = 48;
+    blockPlans.forEach(function (plan) {
+      layoutY = layoutBlock(plan, nodes, layoutY);
+    });
+
+    return {
+      nodes: nodes, edges: edges,
+      collapsed: collapsed, tableBoxCount: tableBoxes.length
+    };
   }
 
   /* ---------------- rendering ---------------- */
@@ -594,6 +639,8 @@
         (n.alias ? '<span class="dnode-alias">AS ' + esc(n.alias) + '</span>' : '');
       el.appendChild(header);
 
+      // header-only (collapsed) boxes render no body — title bar only
+      if (!n.collapsed) {
       var body = document.createElement('div');
       body.className = 'dnode-body';
       if (n.kind === 'apply' || n.kind === 'subquery') {
@@ -633,6 +680,7 @@
         body.innerHTML = '<div class="dnode-empty">no column info</div>';
       }
       el.appendChild(body);
+      } // end if (!n.collapsed)
 
       if (n.highlightable) {
         el.addEventListener('click', function (ev) {
@@ -726,6 +774,8 @@
   // known on a side, attach at that row's center (ER-diagram style) instead of
   // the box center; fall back to box centers otherwise.
   function joinAnchor(a, b, aCol, bCol) {
+    // header-only (collapsed) boxes render no column rows — anchor at borders
+    if (a.collapsed || b.collapsed) return collapsedAnchorPoints(a, b);
     var acx = a.x + a.w / 2, acy = a.y + a.h / 2;
     var bcx = b.x + b.w / 2, bcy = b.y + b.h / 2;
     var dx = bcx - acx, dy = bcy - acy;
@@ -738,6 +788,57 @@
     }
     if (dy >= 0) return [acx, a.y + a.h, bcx, b.y];
     return [acx, a.y, bcx, b.y + b.h];
+  }
+
+  // Classic box-border anchors — the pure anchor spec shared with the test
+  // suite (computeEdgeAnchors). Live rendering routes apply/subquery edges
+  // through edgeRoutes; collapsed boxes anchor through collapsedAnchorPoints.
+  function anchorPoints(a, b) {
+    var acx = a.x + a.w / 2, acy = a.y + a.h / 2;
+    var bcx = b.x + b.w / 2, bcy = b.y + b.h / 2;
+    var dx = bcx - acx, dy = bcy - acy;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      if (dx >= 0) return [a.x + a.w, acy, b.x, bcy];      // right -> left
+      return [a.x, acy, b.x + b.w, bcy];                    // left  -> right
+    }
+    if (dy >= 0) return [acx, a.y + a.h, bcx, b.y];         // bottom -> top
+    return [acx, a.y, bcx, b.y + b.h];                      // top -> bottom
+  }
+
+  /* Anchors for header-only (collapsed) boxes: no column rows are rendered,
+   * so join edges anchor to the box border instead. Boxes in different rows
+   * get vertical anchors (bottom -> top / top -> bottom edge midpoints —
+   * reads cleanly and never crosses the row above); boxes sharing a row band
+   * get facing side edges, same as the full-box case. */
+  function collapsedAnchorPoints(a, b) {
+    var acx = a.x + a.w / 2, acy = a.y + a.h / 2;
+    var bcx = b.x + b.w / 2, bcy = b.y + b.h / 2;
+    var sameBand = a.y < b.y + b.h && b.y < a.y + a.h;   // vertical overlap
+    if (!sameBand) {
+      if (bcy >= acy) return [acx, a.y + a.h, bcx, b.y]; // a above b: bottom -> top
+      return [acx, a.y, bcx, b.y + b.h];                 // a below b: top -> bottom
+    }
+    var dx = bcx - acx;
+    if (dx >= 0) return [a.x + a.w, acy, b.x, bcy];      // right -> left
+    return [a.x, acy, b.x + b.w, bcy];                    // left  -> right
+  }
+
+  /* Pure anchor computation for every edge of a diagram (no DOM): the
+   * renderer and the test suite share this, so edge geometry is verifiable.
+   * One {from,to,x1,y1,x2,y2} per edge; null when an endpoint box is
+   * missing. Collapsed diagrams (or edges touching a collapsed box) use the
+   * border-anchor path; everything else keeps the classic box-center path. */
+  function computeEdgeAnchors(diagram) {
+    var byId = {};
+    (diagram.nodes || []).forEach(function (n) { byId[n.id] = n; });
+    return (diagram.edges || []).map(function (e) {
+      var a = byId[e.from], b = byId[e.to];
+      if (!a || !b) return null;
+      var pts = (a.collapsed || b.collapsed)
+        ? collapsedAnchorPoints(a, b)
+        : anchorPoints(a, b);
+      return { from: e.from, to: e.to, x1: pts[0], y1: pts[1], x2: pts[2], y2: pts[3] };
+    });
   }
 
   /* Fan routing for apply/subquery edges whose child boxes spread out in a row
@@ -901,6 +1002,11 @@
   S.segHitsBox = segHitsBox;
   S.rowY = rowY;
   S.joinAnchor = joinAnchor;
+  S.anchorPoints = anchorPoints;
+  S.collapsedAnchorPoints = collapsedAnchorPoints;
+  S.computeEdgeAnchors = computeEdgeAnchors;
+  S.isTableBox = isTableBox;
+  S.COLLAPSE_THRESHOLD = COLLAPSE_THRESHOLD;
   S.getZoom = function () { return zoom; };
   S.clampZoom = clampZoom;
   S.zoomBy = zoomBy;

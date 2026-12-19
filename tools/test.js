@@ -730,6 +730,122 @@ section('column-accurate join anchors');
     'CREATE VIEW registers columns');
 }
 
+/* ---------- collapse-to-header on large diagrams (>= COLLAPSE_THRESHOLD) ---------- */
+section('collapse-to-header (large diagrams)');
+{
+  const wideSrc = fs.readFileSync(path.join(root, 'tools', 'fixtures', 'wide-schema.sql'), 'utf8');
+
+  // segment-vs-rect intersection (Liang-Barsky clipping); pad shrinks the
+  // rect so anchors sitting exactly on a box border don't count as pierces
+  function segHitsRect(x1, y1, x2, y2, r, pad) {
+    const xmin = r.x + pad, ymin = r.y + pad, xmax = r.x + r.w - pad, ymax = r.y + r.h - pad;
+    if (xmax <= xmin || ymax <= ymin) return false;
+    const dx = x2 - x1, dy = y2 - y1;
+    const p = [-dx, dx, -dy, dy], q = [x1 - xmin, xmax - x1, y1 - ymin, ymax - y1];
+    let t0 = 0, t1 = 1;
+    for (let i = 0; i < 4; i++) {
+      if (p[i] === 0) { if (q[i] < 0) return false; continue; }
+      const t = q[i] / p[i];
+      if (p[i] < 0) { if (t > t1) return false; if (t > t0) t0 = t; }
+      else { if (t < t0) return false; if (t < t1) t1 = t; }
+    }
+    return t0 <= t1;
+  }
+  function overlaps(a, b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  }
+  function overlapCount(nodes) {
+    let n = 0;
+    for (let i = 0; i < nodes.length; i++)
+      for (let j = i + 1; j < nodes.length; j++)
+        if (overlaps(nodes[i], nodes[j])) n++;
+    return n;
+  }
+  function pierceCount(diagram) {
+    const anchors = S.computeEdgeAnchors(diagram);
+    let n = 0;
+    anchors.forEach((anch, i) => {
+      if (!anch) return;
+      const e = diagram.edges[i];
+      diagram.nodes.forEach(nd => {
+        if (nd.id === e.from || nd.id === e.to) return; // anchors sit on endpoint borders
+        if (segHitsRect(anch.x1, anch.y1, anch.x2, anch.y2, nd, 2)) n++;
+      });
+    });
+    return n;
+  }
+
+  // threshold constant
+  ok(S.COLLAPSE_THRESHOLD === 20, 'COLLAPSE_THRESHOLD defaults to 20, got ' + S.COLLAPSE_THRESHOLD);
+
+  // (1) collapse engages at the threshold
+  ok((S.parseScript(wideSrc).errors || []).length === 0, 'wide-schema fixture: zero lexer errors');
+  const wide = S.buildDiagram(S.parseScript(wideSrc));
+  const wideTables = wide.nodes.filter(S.isTableBox);
+  ok(wide.tableBoxCount === 22, 'wide fixture has 22 table boxes, got ' + wide.tableBoxCount);
+  ok(wide.collapsed === true, 'wide diagram (>= 20 tables) collapses to header-only');
+  ok(wideTables.every(n => n.collapsed), 'every table box is collapsed');
+  ok(wideTables.every(n => n.h === 34), 'collapsed boxes are header-height only (34px), got ' +
+    [...new Set(wideTables.map(n => n.h))].join(','));
+  ok(wideTables.every(n => Array.isArray(n.cols) && n.cols.length >= 2),
+    'collapsed boxes keep their column data (schema intact, just not rendered)');
+
+  // (2) no box overlaps in the collapsed diagram
+  ok(overlapCount(wide.nodes) === 0, 'collapsed diagram: no overlapping boxes (' + wide.nodes.length + ' nodes)');
+
+  // (3) edges route without piercing; anchors on borders; nothing collinear
+  ok(wide.edges.length === 20, 'wide fixture has 20 join edges, got ' + wide.edges.length);
+  const wideAnchors = S.computeEdgeAnchors(wide);
+  ok(wideAnchors.every(a => a), 'every wide-fixture edge resolves anchors (no missing endpoint boxes)');
+  ok(pierceCount(wide) === 0, 'collapsed diagram: no edge pierces a third-party box (' + pierceCount(wide) + ' piercings)');
+  let offBorder = 0;
+  wideAnchors.forEach((anch, i) => {
+    if (!anch) return;
+    const e = wide.edges[i];
+    const A = wide.nodes.find(n => n.id === e.from), B = wide.nodes.find(n => n.id === e.to);
+    const onRect = (n, x, y) => x >= n.x - 0.01 && x <= n.x + n.w + 0.01 && y >= n.y - 0.01 && y <= n.y + n.h + 0.01;
+    if (!onRect(A, anch.x1, anch.y1) || !onRect(B, anch.x2, anch.y2)) offBorder++;
+  });
+  ok(offBorder === 0, 'collapsed anchors sit on endpoint box borders (' + offBorder + ' off)');
+  const anchorTuples = new Set(wideAnchors.map(a => a && [a.x1, a.y1, a.x2, a.y2].join(',')));
+  ok(anchorTuples.size === wideAnchors.filter(Boolean).length,
+    'no collinear/stacked edges: all anchor lines distinct (' + anchorTuples.size + '/' + wideAnchors.length + ')');
+
+  // boundary behaviour: just under / exactly at / just over the threshold
+  function chainSql(n) {
+    const L = [], al = 'abcdefghijklmnopqrstuvwxyz';
+    for (let i = 1; i <= n; i++)
+      L.push('CREATE TABLE dbo.T' + String(i).padStart(2, '0') + ' (Id INT NOT NULL' + (i > 1 ? ', PrevId INT' : '') + ');');
+    L.push('SELECT ' + al.slice(0, n).split('').map(a => a + '.Id').join(', '));
+    L.push('FROM dbo.T01 AS ' + al[0]);
+    for (let i = 2; i <= n; i++)
+      L.push('INNER JOIN dbo.T' + String(i).padStart(2, '0') + ' AS ' + al[i - 1] + ' ON ' + al[i - 1] + '.PrevId = ' + al[i - 2] + '.Id');
+    L.push(';');
+    return L.join('\n');
+  }
+  const d19 = S.buildDiagram(S.parseScript(chainSql(19)));
+  ok(d19.collapsed === false && d19.tableBoxCount === 19, '19 tables: no collapse (below threshold)');
+  ok(d19.nodes.filter(S.isTableBox).every(n => n.h > 34 && !n.collapsed), '19-table diagram keeps full column boxes');
+  ok(overlapCount(d19.nodes) === 0, '19-table diagram: no overlaps');
+  const d20 = S.buildDiagram(S.parseScript(chainSql(20)));
+  ok(d20.collapsed === true && d20.tableBoxCount === 20, '20 tables: collapse engages (at threshold)');
+  ok(d20.nodes.filter(S.isTableBox).every(n => n.collapsed && n.h === 34), '20-table diagram: all boxes header-only');
+  ok(overlapCount(d20.nodes) === 0, '20-table diagram: no overlaps');
+  const d21 = S.buildDiagram(S.parseScript(chainSql(21)));
+  ok(d21.collapsed === true && d21.nodes.filter(S.isTableBox).every(n => n.collapsed), '21 tables: collapse engages');
+  ok(overlapCount(d21.nodes) === 0, '21-table diagram: no overlaps');
+
+  // (4) default sample (7 nodes, under threshold): unchanged full-column rendering
+  const samp = S.buildDiagram(S.parseScript(readSample()));
+  ok(samp.collapsed === false, 'default sample (under threshold) does not collapse');
+  ok(samp.nodes.length === 7, 'default sample still has 7 nodes, got ' + samp.nodes.length);
+  const sampTables = samp.nodes.filter(S.isTableBox);
+  ok(sampTables.length === 3 && sampTables.every(n => !n.collapsed && n.h > 34),
+    'sample table boxes render full columns (not collapsed)');
+  ok(overlapCount(samp.nodes) === 0, 'default sample: no overlapping boxes');
+  ok(S.computeEdgeAnchors(samp).every(a => a), 'sample: every edge resolves anchors');
+}
+
 console.log('\n================');
 console.log('PASSED: ' + passed + '   FAILED: ' + failed);
 process.exit(failed ? 1 : 0);
