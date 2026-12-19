@@ -432,6 +432,59 @@ section('samples folder removed, single hardcoded sample');
   ok(!src.includes('Sample 4'), 'embedded sample has no "Sample 4" header text');
 }
 
+/* ---------- tier-1 syntax errors (lexer-level, no grammar knowledge) ---------- */
+section('tier-1 syntax errors');
+{
+  function errs(src) { return S.tokenize(src).errors || []; }
+  function msgs(list) { return list.map(e => e.msg).join(' | '); }
+
+  ok(errs('SELECT a, b FROM t WHERE x = (1 + 2)').length === 0, 'clean SQL: zero errors');
+  ok(errs("SELECT 'abc FROM t").length === 1 && /Unterminated string/i.test(msgs(errs("SELECT 'abc FROM t"))),
+    "unterminated ' string flagged");
+  ok(errs("SELECT N'abc").length === 1, "unterminated N' string flagged");
+  ok(errs("SELECT 'it''s fine' FROM t").length === 0, "'' escape inside a string is not an error");
+  ok(errs("SELECT 'abc''").length === 1, "string ending in an '' escape is still unterminated");
+  ok(errs('SELECT "abc FROM t').length === 1 && /quoted identifier/i.test(msgs(errs('SELECT "abc FROM t'))),
+    'unterminated " quoted identifier flagged');
+  ok(errs('SELECT [abc FROM t').length === 1 && /bracketed/i.test(msgs(errs('SELECT [abc FROM t'))),
+    'unterminated [bracketed identifier flagged');
+  ok(errs('SELECT 1 /* oops').length === 1 && /comment/i.test(msgs(errs('SELECT 1 /* oops'))),
+    'unterminated block comment flagged');
+  ok(errs('SELECT 1 -- ) not a paren').length === 0, "parens inside line comments don't count");
+  ok(errs("SELECT '(' , ')' FROM t").length === 0, 'parens inside string literals do not count');
+  ok(errs('SELECT /* ( */ 1').length === 0, 'parens inside block comments do not count');
+  ok(errs('SELECT [(] FROM t').length === 0, 'parens inside bracketed identifiers do not count');
+  ok(errs('SELECT (1 + 2 * 3) / 4]').length === 1 && /Unmatched '\]'/.test(msgs(errs('SELECT (1 + 2 * 3) / 4]'))),
+    'stray ] flagged');
+  ok(errs('SELECT (1').length === 1 && /Unclosed/.test(msgs(errs('SELECT (1'))), "unclosed '(' flagged");
+  ok(errs('SELECT 1)').length === 1 && /Unmatched/.test(msgs(errs('SELECT 1)'))), "unmatched ')' flagged");
+  {
+    const oe = errs('SELECT (1')[0];
+    ok(oe && oe.s === 7 && oe.e === 8, 'unclosed ( error points at the paren (s=7), got s=' + (oe && oe.s));
+  }
+  {
+    const multi = errs("SELECT ) , 'oops");
+    ok(multi.length === 2, "unmatched ) + unterminated string -> 2 errors, got " + multi.length);
+  }
+  {
+    const e1 = errs("SELECT 'abc\nFROM t")[0];
+    ok(e1 && e1.e === 11, "unterminated-string highlight capped at EOL (e=11), got e=" + (e1 && e1.e));
+  }
+  ok((S.parseScript("SELECT 'abc").errors || []).length === 1, 'parseScript passes lexer errors to the model');
+  ok((S.parseScript(readSample()).errors || []).length === 0, 'embedded sample: zero errors (regression guard)');
+  ok((S.parseScript(JOIN_SRC).errors || []).length === 0, 'JOIN_SRC fixture: zero errors');
+  ok((S.parseScript(APPLY_SRC).errors || []).length === 0, 'APPLY_SRC fixture: zero errors');
+  ok((S.parseScript(SUBQ_SRC).errors || []).length === 0, 'SUBQ_SRC fixture: zero errors');
+  {
+    const fixture = fs.readFileSync(path.join(root, 'tools', 'fixtures', 'warehouse-view.sql'), 'utf8');
+    ok((S.parseScript(fixture).errors || []).length === 0, 'warehouse fixture (real-world SQL): zero lexer errors');
+  }
+  {
+    const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    ok(html.indexOf('id="err-badge"') >= 0, 'index.html has the #err-badge toolbar element');
+  }
+}
+
 console.log('\n================');
 console.log('PASSED: ' + passed + '   FAILED: ' + failed);
 process.exit(failed ? 1 : 0);

@@ -827,7 +827,8 @@
   /* ---------------- script entry ---------------- */
 
   function parseScript(src) {
-    var tokens = S.significant(S.tokenize(src));
+    var rawTokens = S.tokenize(src);
+    var tokens = S.significant(rawTokens);
     var columnMap = {};
     var cteNames = [];
     var queries = [];
@@ -877,7 +878,8 @@
     }
     if (!main && queries.length) main = queries[0];
 
-    return { src: src, columnMap: columnMap, cteNames: cteNames, queries: queries, main: main };
+    return { src: src, columnMap: columnMap, cteNames: cteNames, queries: queries, main: main,
+             errors: rawTokens.errors || [] };
   }
 
   /* ---------------- highlight ranges (pure model logic) ---------------- */
