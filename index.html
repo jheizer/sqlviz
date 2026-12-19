@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL Viz — browser-only T-SQL diagram editor</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header id="toolbar">
+  <span id="logo">SQL&nbsp;Viz</span>
+  <span class="tb-group">
+    <label for="sample-select">Sample:</label>
+    <select id="sample-select">
+      <option value="">— load a sample —</option>
+    </select>
+  </span>
+  <span class="tb-group">
+    <button id="btn-render" title="Ctrl+Enter">Parse / Render</button>
+    <button id="btn-format" title="Reformat SQL in place: indent + keyword casing">Format SQL</button>
+    <button id="btn-reset" title="Clear saved box positions from localStorage">Reset layout</button>
+  </span>
+  <span class="tb-group" id="zoombar" role="group" aria-label="Diagram zoom">
+    <button id="zoom-out" title="Zoom out (or Ctrl+scroll over the diagram)">&minus;</button>
+    <span id="zoom-label" title="Current diagram zoom">100%</span>
+    <button id="zoom-in" title="Zoom in (or Ctrl+scroll over the diagram)">+</button>
+    <button id="zoom-fit" title="Zoom to fit: show every box in the pane (never enlarges past 100%)">Fit</button>
+  </span>
+  <span id="status" role="status"></span>
+</header>
+
+<main>
+  <section id="diagram-pane" aria-label="Diagram pane">
+    <div id="diagram"></div>
+  </section>
+
+  <div id="splitter" title="Drag to resize the SQL pane"></div>
+
+  <section id="sql-pane" aria-label="SQL pane">
+    <div class="sqlwrap">
+      <div id="hl" aria-hidden="true"><div id="hl-inner"></div></div>
+      <textarea id="sql" wrap="off" spellcheck="false" autocomplete="off"
+        placeholder="Paste T-SQL here, then press Parse / Render (Ctrl+Enter).&#10;Click a table box to highlight its SELECT / WHERE / JOIN parts."></textarea>
+    </div>
+  </section>
+</main>
+
+<footer id="footbar">
+  <span>100% client-side — nothing you type or paste ever leaves this page. Positions &amp; draft persist in localStorage only.</span>
+</footer>
+
+<script src="js/tokenizer.js"></script>
+<script src="js/parser.js"></script>
+<script src="js/formatter.js"></script>
+<script src="js/diagram.js"></script>
+<script src="js/samples.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
