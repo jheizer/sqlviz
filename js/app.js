@@ -134,7 +134,6 @@
     el.hlInner = $('hl-inner');
     el.diagram = $('diagram');
     el.status = $('status');
-    el.sampleSelect = $('sample-select');
     $('btn-render').addEventListener('click', function () { doRender(); });
     $('btn-format').addEventListener('click', doFormat);
     $('btn-reset').addEventListener('click', function () {
@@ -159,22 +158,9 @@
         { x: ev.clientX - r.left, y: ev.clientY - r.top });
     }, { passive: false });
 
-    // samples dropdown (embedded so it works from file:// with no fetch)
+    // embedded sample text (no dropdown UI — removed per review); works from
+    // file:// with no fetch. The first embedded sample is the page default.
     var samples = S.SAMPLES || {};
-    Object.keys(samples).forEach(function (name) {
-      var opt = document.createElement('option');
-      opt.value = name;
-      opt.textContent = name;
-      el.sampleSelect.appendChild(opt);
-    });
-    el.sampleSelect.addEventListener('change', function () {
-      var name = el.sampleSelect.value;
-      if (samples[name]) {
-        el.sql.value = samples[name];
-        clearHighlight();
-        doRender();
-      }
-    });
 
     el.sql.addEventListener('input', function () {
       clearHighlight(); // offsets are stale after edits
@@ -221,7 +207,6 @@
     var sampleNames = Object.keys(samples);
     if (sampleNames.length) {
       el.sql.value = samples[sampleNames[0]];
-      el.sampleSelect.value = sampleNames[0];
     }
     clearHighlight();
     doRender();

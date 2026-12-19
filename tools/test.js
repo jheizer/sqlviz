@@ -405,6 +405,16 @@ section('github header link');
   }
 }
 
+/* ---------- no sample dropdown (removed per review 2026-12-18) ---------- */
+section('sample dropdown removed');
+{
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  ok(!html.includes('sample-select'), 'index.html has no sample dropdown');
+  const app = fs.readFileSync(path.join(root, 'js', 'app.js'), 'utf8');
+  ok(!app.includes('sampleSelect'), 'app.js has no sample dropdown wiring');
+  ok(app.includes('S.SAMPLES'), 'app.js still embeds the default sample text');
+}
+
 console.log('\n================');
 console.log('PASSED: ' + passed + '   FAILED: ' + failed);
 process.exit(failed ? 1 : 0);
