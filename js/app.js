@@ -1,9 +1,14 @@
 /* SQL Viz — app wiring: toolbar, panes, samples, highlight overlay,
- * tier-1 syntax-error marks (red) + issue badge. */
+ * tier-1 syntax-error marks (red) + issue badge, syntax coloring. */
 (function (root) {
   'use strict';
 
   var S = root.SQVIZ;
+
+  // overlay painting + range merging live in js/highlight.js (pure + testable)
+  var esc = S.esc;
+  var mergeRanges = S.mergeRanges;
+  var paintHighlight = S.paintHighlight;
 
   var state = {
     model: null,
@@ -19,60 +24,15 @@
   // tier-1 lexer errors as paint ranges: {s, e, cls:'err', title}
   var errorRanges = [];
 
-  function esc(s) {
-    return String(s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
   function $(id) { return document.getElementById(id); }
 
-  /* ------- highlight + error overlay (ranges: parser.js / tokenizer.js) ------- */
+  /* ------- highlight + error overlay (ranges: parser.js / tokenizer.js /
+   * highlight.js — mergeRanges + paintHighlight are imported above) ------- */
 
-  /* Merge gold highlight ranges and red error ranges into non-overlapping
-   * marked segments (on overlap the error wins). Uncovered gaps stay plain
-   * text — paintHighlight fills them in. */
-  function mergeRanges(a, b) {
-    var all = a.concat(b);
-    if (!all.length) return [];
-    var pts = [];
-    all.forEach(function (r) {
-      if (pts.indexOf(r.s) < 0) pts.push(r.s);
-      if (pts.indexOf(r.e) < 0) pts.push(r.e);
-    });
-    pts.sort(function (x, y) { return x - y; });
-    var out = [];
-    for (var i = 0; i + 1 < pts.length; i++) {
-      var p = pts[i], q = pts[i + 1];
-      var covering = all.filter(function (r) { return r.s <= p && r.e >= q; });
-      if (!covering.length) continue; // gap between marks -> plain text
-      var cls = 'hl', title = '';
-      for (var ci = 0; ci < covering.length; ci++) {
-        if (covering[ci].cls === 'err') { cls = 'err'; title = covering[ci].title || ''; break; }
-        if (!title && covering[ci].title) title = covering[ci].title;
-      }
-      var last = out[out.length - 1];
-      if (last && last.e === p && last.cls === cls) last.e = q; // merge contiguous
-      else out.push({ s: p, e: q, cls: cls, title: title });
-    }
-    return out;
-  }
-
-  function paintHighlight(src, ranges) {
-    var html = '';
-    var pos = 0;
-    ranges.forEach(function (r) {
-      if (r.s > pos) html += esc(src.slice(pos, r.s));
-      var seg = esc(src.slice(r.s, r.e));
-      if (r.cls === 'err') {
-        html += '<mark class="err" title="' + esc(r.title || '') + '">' + seg + '</mark>';
-      } else {
-        html += '<mark>' + seg + '</mark>';
-      }
-      pos = r.e;
-    });
-    html += esc(src.slice(pos));
-    el.hlInner.innerHTML = html + '\n';
+  /* syntax coloring ranges for the parsed model (keywords / strings /
+   * comments / numbers); empty until a successful render. */
+  function currentSyntaxRanges() {
+    return state.model && state.model.tokens ? S.syntaxRanges(state.model.tokens) : [];
   }
 
   function currentGoldRanges() {
@@ -84,12 +44,31 @@
 
   function repaint() {
     if (!state.model) { el.hlInner.innerHTML = ''; return; }
-    paintHighlight(state.model.src, mergeRanges(currentGoldRanges(), errorRanges));
+    el.hlInner.innerHTML =
+      paintHighlight(state.model.src, mergeRanges(currentGoldRanges(), errorRanges, currentSyntaxRanges())) + '\n';
   }
 
+  // typing path: color the typed/pasted text immediately. Measured: ~36ms
+  // full pass at 1000 lines (77KB) — fine pasted, laggy per keystroke, so
+  // beyond ~1000 lines paint plain instantly and color when typing pauses.
+  var LARGE_SYNTAX_CHARS = 60000; // ~1000 lines
+  var syntaxTimer = null;
+
   function clearHighlight() {
-    if (el.sql.value) paintHighlight(el.sql.value, []);
-    else el.hlInner.innerHTML = '';
+    var text = el.sql.value;
+    if (!text) { el.hlInner.innerHTML = ''; return; }
+    if (text.length > LARGE_SYNTAX_CHARS) {
+      el.hlInner.innerHTML = paintHighlight(text, []) + '\n';
+      if (syntaxTimer) clearTimeout(syntaxTimer);
+      syntaxTimer = setTimeout(function () {
+        syntaxTimer = null;
+        if (el.sql.value === text) {
+          el.hlInner.innerHTML = paintHighlight(text, S.syntaxRangesOf(text)) + '\n';
+        }
+      }, 100);
+    } else {
+      el.hlInner.innerHTML = paintHighlight(text, S.syntaxRangesOf(text)) + '\n';
+    }
   }
 
   // map lexer {s,e,msg} to paint ranges with line-numbered tooltips
@@ -192,7 +171,8 @@
       // gold highlights stay cleared (their ranges belong to the old text)
       errorRanges = errorRangesFrom(el.sql.value, S.tokenize(el.sql.value).errors);
       updateErrBadge();
-      paintHighlight(el.sql.value, mergeRanges([], errorRanges));
+      el.hlInner.innerHTML =
+        paintHighlight(el.sql.value, mergeRanges([], errorRanges, S.syntaxRangesOf(el.sql.value))) + '\n';
       syncScroll();
       el.status.textContent = 'SQL formatted (keywords uppercased, indented). Press Parse / Render to refresh the diagram.';
     } catch (err) {
