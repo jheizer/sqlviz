@@ -16,6 +16,7 @@ load('js/tokenizer.js');
 load('js/parser.js');
 load('js/formatter.js');
 load('js/diagram.js'); // buildDiagram is pure; renderDiagram needs DOM (not called here)
+load('js/samples.js'); // the one hardcoded sample (embedded text, page default)
 
 const S = globalThis.SQVIZ;
 
@@ -26,16 +27,17 @@ function ok(cond, msg) {
 }
 function section(name) { console.log('\n== ' + name + ' =='); }
 
-function readSample(f) {
-  return fs.readFileSync(path.join(root, 'samples', f), 'utf8');
+function readSample() {
+  const samples = globalThis.SQVIZ.SAMPLES;
+  return samples[Object.keys(samples)[0]];
 }
 
 function nodeByTitle(diagram, titlePart) {
   return diagram.nodes.find(n => n.title.toLowerCase().includes(titlePart.toLowerCase()));
 }
 
-/* Inline fixtures - the harness is independent of the samples/ folder, which
- * now ships exactly one script (04-mixed-everything.sql, the page default). */
+/* Inline fixtures + the one hardcoded embedded sample (js/samples.js, key
+ * "default") — there is no samples/ folder anymore. */
 const JOIN_SRC = [
   '-- Top customers by quantity',
   'CREATE TABLE dbo.Customers (',
@@ -169,10 +171,10 @@ section('subqueries (inline fixture)');
   ok(ranges.length >= 2, 'Employees highlight ranges >= 2, got ' + ranges.length);
 }
 
-/* ---------- sample 4: mixed ---------- */
-section('sample 04-mixed-everything');
+/* ---------- embedded sample (default page text) ---------- */
+section('embedded sample (default page text)');
 {
-  const src = readSample('04-mixed-everything.sql');
+  const src = readSample();
   const model = S.parseScript(src);
   ok(model.columnMap['dbo.vactiveparts'], 'CREATE VIEW dbo.vActiveParts registered');
   const v = model.columnMap['dbo.vactiveparts'];
@@ -232,9 +234,9 @@ section('review fixes');
   ok(/o\.CustomerId\s*=\s*c\.CustomerId/.test(allKeys1), 'fixture: customer<->order join key shown');
   ok(/oi\.OrderId\s*=\s*o\.OrderId/.test(allKeys1), 'fixture: orderitem<->order join key shown');
 
-  // 2. No overlapping boxes in any sample.
-  ['04-mixed-everything.sql'].forEach(f => {
-    const d = S.buildDiagram(S.parseScript(readSample(f)));
+  // 2. No overlapping boxes in the embedded sample.
+  {
+    const d = S.buildDiagram(S.parseScript(readSample()));
     let overlaps = 0;
     for (let i = 0; i < d.nodes.length; i++) {
       for (let j = i + 1; j < d.nodes.length; j++) {
@@ -242,16 +244,16 @@ section('review fixes');
         if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) overlaps++;
       }
     }
-    ok(overlaps === 0, f + ': no overlapping boxes (' + d.nodes.length + ' nodes)');
-  });
+    ok(overlaps === 0, 'embedded sample: no overlapping boxes (' + d.nodes.length + ' nodes)');
+  }
 
   // 3. APPLY edges hang off the correlated table, not always the first table.
-  const src4 = readSample('04-mixed-everything.sql');
+  const src4 = readSample();
   const d4 = S.buildDiagram(S.parseScript(src4));
   const apply4 = d4.edges.filter(e => e.kind === 'apply');
-  ok(apply4.length >= 2, 'sample 4: apply edges exist');
+  ok(apply4.length >= 2, 'embedded sample: apply edges exist');
   ok(apply4.every(e => e.from === 't:dbo.parts:1'),
-    'sample 4: CROSS/OUTER APPLY correlated to p hangs off Parts, not Suppliers');
+    'embedded sample: CROSS/OUTER APPLY correlated to p hangs off Parts, not Suppliers');
 
   // 4. Apply/subquery boxes are clickable and carry highlight ranges.
   const model2 = S.parseScript(APPLY_SRC);
@@ -413,6 +415,21 @@ section('sample dropdown removed');
   const app = fs.readFileSync(path.join(root, 'js', 'app.js'), 'utf8');
   ok(!app.includes('sampleSelect'), 'app.js has no sample dropdown wiring');
   ok(app.includes('S.SAMPLES'), 'app.js still embeds the default sample text');
+}
+
+/* ---------- samples folder removed; one hardcoded sample (review 2026-12-18) ---------- */
+section('samples folder removed, single hardcoded sample');
+{
+  ok(!fs.existsSync(path.join(root, 'samples')), 'samples/ folder is gone');
+  ok(!fs.existsSync(path.join(root, 'tools', 'gen-samples.js')), 'tools/gen-samples.js is gone');
+  ok(!fs.existsSync(path.join(root, 'tools', 'diag.js')), 'tools/diag.js is gone');
+  const keys = Object.keys(S.SAMPLES);
+  ok(keys.length === 1, 'exactly one embedded sample, got ' + keys.length);
+  ok(keys[0] === 'default', 'embedded sample key is "default"');
+  const src = readSample();
+  ok(src.startsWith('CREATE TABLE'), 'embedded sample starts with the first statement (no header banner)');
+  ok(!src.includes('===='), 'embedded sample has no banner header');
+  ok(!src.includes('Sample 4'), 'embedded sample has no "Sample 4" header text');
 }
 
 console.log('\n================');
