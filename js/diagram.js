@@ -733,14 +733,20 @@
     return [acx, a.y, bcx, b.y + b.h];
   }
 
-  /* Orthogonal side-lane routing for apply/subquery edges whose child box is
-   * stacked directly under its driver. Straight center-to-center lines would
-   * share one vertical corridor and pierce the boxes stacked above the target,
-   * so each edge gets its own exit height on the driver's side, its own
-   * vertical lane in the empty gap corridor, and a side entry at the child's
-   * mid-height. Pure geometry; exported for tests. */
+  /* Vertical-first routing for apply/subquery edges whose child box is
+   * stacked under its driver: leave the driver's BOTTOM edge, enter the
+   * child's TOP edge. A clear vertical shot is a single straight drop; an
+   * obstacle in the way gets a U-detour — down, out to a side lane, down the
+   * lane, back in above the child, then down into its top. Parallel detours
+   * spread their first turns through the gap under the driver and stack their
+   * lanes outward so no two horizontals or lanes ever coincide. Pure geometry;
+   * exported for tests. */
   var LANE_GAP = 26;   // lane distance from the box column
   var LANE_STEP = 14;  // per-edge lane offset so parallel lanes never coincide
+  var PORT_PAD = 24;   // keep ports this far from the box corners
+  var PORT_STEP = 28;  // spacing between multiple ports along one edge
+
+  function clampPort(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
   function edgeRoutes(nodes, edges) {
     var byId = {};
@@ -757,21 +763,47 @@
     Object.keys(groups).forEach(function (key) {
       var list = groups[key];
       list.sort(function (p, q) { return p.child.y - q.child.y; }); // stack order
-      var drv = list[0].drv;
       var colLeft = Math.min.apply(null, list.map(function (o) { return o.child.x; }));
       var colRight = Math.max.apply(null, list.map(function (o) { return o.child.x + o.child.w; }));
-      var leftSide = drv.x >= 88; // enough room for lanes on the left?
-      var n = list.length;
-      list.forEach(function (o, idx) {
+      var leftSide = list[0].drv.x >= 88; // enough room for lanes on the left?
+
+      // classify each edge: straight (clear vertical shot) or detour (blocked)
+      list.forEach(function (o) {
+        var aBot = o.drv.y + o.drv.h, bTop = o.child.y;
+        var ovL = Math.max(o.drv.x, o.child.x) + PORT_PAD;
+        var ovR = Math.min(o.drv.x + o.drv.w, o.child.x + o.child.w) - PORT_PAD;
+        o.obs = nodes.filter(function (n) {
+          return n !== o.drv && n !== o.child && n.y < bTop && n.y + n.h > aBot;
+        });
+        var cx = (ovL + ovR) / 2;
+        o.straight = ovL <= ovR && !o.obs.some(function (n) { return cx > n.x && cx < n.x + n.w; });
+      });
+      var detours = list.filter(function (o) { return !o.straight; });
+      var detourN = 0;
+      list.forEach(function (o) {
+        var a = o.drv, b = o.child;
+        var aBot = a.y + a.h, bTop = b.y;
+        if (o.straight) {
+          var ovL = Math.max(a.x, b.x) + PORT_PAD;
+          var ovR = Math.min(a.x + a.w, b.x + b.w) - PORT_PAD;
+          var x = clampPort((ovL + ovR) / 2, ovL, ovR);
+          routes[o.i] = { kind: 'straight', x: x, y1: aBot, y2: bTop, drv: a, child: b, edge: o.e };
+          return;
+        }
+        var k = detourN++;
+        var laneX = leftSide ? colLeft - LANE_GAP - k * LANE_STEP
+                             : colRight + LANE_GAP + k * LANE_STEP;
+        var exitX = clampPort(a.x + PORT_PAD + k * PORT_STEP, a.x + 8, a.x + a.w - 8);
+        var entryX = clampPort(b.x + PORT_PAD + k * PORT_STEP, b.x + 8, b.x + b.w - 8);
+        var minTop = o.obs.length ? Math.min.apply(null, o.obs.map(function (n) { return n.y; })) : aBot;
+        var maxBot = o.obs.length ? Math.max.apply(null, o.obs.map(function (n) { return n.y + n.h; })) : aBot;
+        var gap = Math.max(minTop - aBot, 1);
+        var turnY1 = aBot + gap * (k + 1) / (detours.length + 1);
+        var turnY2 = o.obs.length ? (maxBot + bTop) / 2 : bTop - 12;
         routes[o.i] = {
-          side: leftSide ? 'L' : 'R',
-          sx: leftSide ? drv.x : drv.x + drv.w,
-          sy: drv.y + drv.h * (idx + 1) / (n + 1),
-          laneX: leftSide ? colLeft - LANE_GAP - idx * LANE_STEP
-                          : colRight + LANE_GAP + idx * LANE_STEP,
-          ex: leftSide ? o.child.x : o.child.x + o.child.w,
-          entryY: o.child.y + o.child.h / 2,
-          drv: drv, child: o.child, edge: o.e
+          kind: 'detour', side: leftSide ? 'L' : 'R',
+          exitX: exitX, laneX: laneX, turnY1: turnY1, turnY2: turnY2, entryX: entryX,
+          y1: aBot, y2: bTop, drv: a, child: b, edge: o.e
         };
       });
     });
@@ -779,7 +811,9 @@
   }
 
   function routeD(rt) {
-    return 'M ' + rt.sx + ' ' + rt.sy + ' H ' + rt.laneX + ' V ' + rt.entryY + ' H ' + rt.ex;
+    if (rt.kind === 'straight') return 'M ' + rt.x + ' ' + rt.y1 + ' L ' + rt.x + ' ' + rt.y2;
+    return 'M ' + rt.exitX + ' ' + rt.y1 + ' V ' + rt.turnY1 + ' H ' + rt.laneX +
+           ' V ' + rt.turnY2 + ' H ' + rt.entryX + ' V ' + rt.y2;
   }
 
   function redrawEdges(diagram) {
@@ -792,10 +826,15 @@
       var rt = routes[i];
       if (rt) {
         e._path.setAttribute('d', routeD(rt));
-        var ly = (rt.sy + rt.entryY) / 2;
-        e._label.setAttribute('x', rt.side === 'L' ? rt.laneX - 6 : rt.laneX + 6);
-        e._label.setAttribute('y', ly + 4);
-        e._label.setAttribute('text-anchor', rt.side === 'L' ? 'end' : 'start');
+        if (rt.kind === 'straight') {
+          e._label.setAttribute('x', rt.x + 8);
+          e._label.setAttribute('y', (rt.y1 + rt.y2) / 2 + 4);
+          e._label.setAttribute('text-anchor', 'start');
+        } else {
+          e._label.setAttribute('x', rt.side === 'L' ? rt.laneX - 6 : rt.laneX + 6);
+          e._label.setAttribute('y', (rt.turnY1 + rt.turnY2) / 2 + 4);
+          e._label.setAttribute('text-anchor', rt.side === 'L' ? 'end' : 'start');
+        }
         return; // routed edges carry no key labels
       }
       var pts = joinAnchor(a, b, e.fromCol, e.toCol);

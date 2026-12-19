@@ -457,8 +457,8 @@ section('tier-1 syntax errors');
   }
 }
 
-/* ---------- edge routing: side lanes, no pierce, no overlaps ---------- */
-section('edge routing (side lanes, no overlaps)');
+/* ---------- edge routing: vertical-first, straight when clear, U-detour ---------- */
+section('edge routing (vertical-first, no overlaps)');
 {
   function segHitsRect(x1, y1, x2, y2, r) {
     var pad = 2;
@@ -473,6 +473,17 @@ section('edge routing (side lanes, no overlaps)');
     return false;
   }
 
+  function routeSegs(rt) {
+    if (rt.kind === 'straight') return [[rt.x, rt.y1, rt.x, rt.y2]];
+    return [
+      [rt.exitX, rt.y1, rt.exitX, rt.turnY1],
+      [rt.exitX, rt.turnY1, rt.laneX, rt.turnY1],
+      [rt.laneX, rt.turnY1, rt.laneX, rt.turnY2],
+      [rt.laneX, rt.turnY2, rt.entryX, rt.turnY2],
+      [rt.entryX, rt.turnY2, rt.entryX, rt.y2]
+    ];
+  }
+
   function audit(src, label, minRouted) {
     var d = S.buildDiagram(S.parseScript(src));
     var routes = S.edgeRoutes(d.nodes, d.edges);
@@ -480,28 +491,24 @@ section('edge routing (side lanes, no overlaps)');
     d.edges.forEach(function (e, i) { if (routes[i]) routed.push({ e: e, rt: routes[i] }); });
     ok(routed.length >= minRouted, label + ': ' + routed.length + ' routed edges (want >= ' + minRouted + ')');
     var problems = [];
-    // per driver: lanes, exit heights and entry heights must all be distinct
+    // per driver: lanes, first turns and bottom ports must all be distinct
     var byDriver = {};
     routed.forEach(function (r) {
       (byDriver[r.rt.drv.id] || (byDriver[r.rt.drv.id] = [])).push(r);
     });
     Object.keys(byDriver).forEach(function (k) {
       var g = byDriver[k];
-      var lanes = g.map(function (r) { return r.rt.laneX; });
+      var det = g.filter(function (r) { return r.rt.kind === 'detour'; });
+      var lanes = det.map(function (r) { return r.rt.laneX; });
       if (new Set(lanes).size !== lanes.length) problems.push('shared lane in driver ' + k);
-      var sys = g.map(function (r) { return r.rt.sy; });
-      if (new Set(sys).size !== sys.length) problems.push('shared exit height in driver ' + k);
-      var eys = g.map(function (r) { return r.rt.entryY; });
-      if (new Set(eys).size !== eys.length) problems.push('shared entry height in driver ' + k);
+      var tys = det.map(function (r) { return r.rt.turnY1; });
+      if (new Set(tys).size !== tys.length) problems.push('shared first turn in driver ' + k);
+      var ports = g.map(function (r) { return r.rt.kind === 'straight' ? r.rt.x : r.rt.exitX; });
+      if (new Set(ports).size !== ports.length) problems.push('shared bottom port in driver ' + k);
     });
     // no routed segment may pierce a box other than its own endpoints
     routed.forEach(function (r) {
-      var segs = [
-        [r.rt.sx, r.rt.sy, r.rt.laneX, r.rt.sy],
-        [r.rt.laneX, r.rt.sy, r.rt.laneX, r.rt.entryY],
-        [r.rt.laneX, r.rt.entryY, r.rt.ex, r.rt.entryY]
-      ];
-      segs.forEach(function (sg) {
+      routeSegs(r.rt).forEach(function (sg) {
         d.nodes.forEach(function (n) {
           if (n === r.rt.drv || n === r.rt.child) return;
           if (segHitsRect(sg[0], sg[1], sg[2], sg[3], n)) {
@@ -518,11 +525,19 @@ section('edge routing (side lanes, no overlaps)');
   var samp = audit(readSample(), 'embedded sample', 4);
   var joinRouted = samp.d.edges.some(function (e, i) { return e.kind === 'join' && samp.routes[i]; });
   ok(!joinRouted, 'join edges are not lane-routed (stay straight)');
-  var rt0 = samp.routed[0].rt;
-  ok(rt0.side === 'L' && rt0.sx === rt0.drv.x, 'left-side routing exits on the driver left edge');
-  ok(rt0.ex === rt0.child.x, 'entry meets the child left edge');
-  ok(rt0.laneX < rt0.drv.x, 'lane sits left of the box column');
-  ok(rt0.entryY > rt0.child.y && rt0.entryY < rt0.child.y + rt0.child.h, 'entry height is the child mid-height');
+  var straights = samp.routed.filter(function (r) { return r.rt.kind === 'straight'; });
+  var detours = samp.routed.filter(function (r) { return r.rt.kind === 'detour'; });
+  ok(straights.length === 1, 'sample: first apply drops straight (got ' + straights.length + ')');
+  ok(detours.length === 3, 'sample: deeper applies detour around the stack (got ' + detours.length + ')');
+  var s0 = straights[0].rt;
+  ok(s0.x > s0.drv.x && s0.x < s0.drv.x + s0.drv.w, 'straight port sits on the driver bottom');
+  ok(s0.y1 === s0.drv.y + s0.drv.h && s0.y2 === s0.child.y, 'straight spans driver bottom to child top');
+  var d0 = detours[0].rt;
+  ok(d0.side === 'L' && d0.laneX < d0.drv.x, 'detour lane sits left of the box column');
+  ok(d0.exitX >= d0.drv.x && d0.exitX <= d0.drv.x + d0.drv.w, 'detour exit port on driver bottom');
+  ok(d0.entryX >= d0.child.x && d0.entryX <= d0.child.x + d0.child.w, 'detour entry port on child top');
+  ok(d0.turnY1 > d0.y1 && d0.turnY1 < d0.y2 && d0.turnY2 > d0.turnY1 && d0.turnY2 < d0.y2,
+    'detour turns sit between driver and child');
   audit(APPLY_SRC, 'applies fixture', 2);
   audit(SUBQ_SRC, 'subqueries fixture', 0);
   audit(JOIN_SRC, 'joins fixture', 0);
