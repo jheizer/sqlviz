@@ -5,7 +5,7 @@ visual editor, built for pasting arbitrary T-SQL scripts and seeing their
 structure — including the things SSMS diagrams never show: **CROSS/OUTER APPLY**
 and **subqueries**.
 
-![SQL Viz — dark-mode diagram pane with table boxes, columns and join edges, beside the SQL pane](docs/screenshot.png)
+![SQL Viz — dark-mode diagram with table boxes, INNER JOIN / CROSS / OUTER APPLY and subquery boxes beside the SQL pane](docs/screenshot.png)
 
 **[Live demo →](https://jheizer.github.io/sqlviz/)** — hosted on GitHub Pages, runs entirely in your browser; nothing you paste is sent to a server.
 
