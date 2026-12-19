@@ -39,6 +39,7 @@ function nodeByTitle(diagram, titlePart) {
 /* Inline fixtures + the one hardcoded embedded sample (js/samples.js, key
  * "default") — there is no samples/ folder anymore. */
 const JOIN_SRC = [
+  '-- Top customers by quantity',
   'SELECT c.CompanyName, o.OrderId, SUM(oi.Qty) AS TotalQty',
   'FROM dbo.Customers c',
   'INNER JOIN dbo.Orders o ON o.CustomerId = c.CustomerId',
@@ -83,12 +84,7 @@ section('plain joins (inline fixture)');
 {
   const src = JOIN_SRC;
   const model = S.parseScript(src);
-  ok(model.columnMap['dbo.customers'], 'CREATE TABLE dbo.Customers registered');
-  const cust = model.columnMap['dbo.customers'];
-  ok(cust && cust.cols.length === 3, 'Customers has 3 columns, got ' + (cust ? cust.cols.length : 0));
-  ok(cust && cust.cols[0].name === 'CustomerId' && /INT/i.test(cust.cols[0].type),
-    'CustomerId typed INT, got ' + JSON.stringify(cust && cust.cols[0]));
-  ok(cust && cust.cols[2].type === 'NVARCHAR(50)', 'Country typed NVARCHAR(50), got ' + (cust ? cust.cols[2].type : ''));
+  // (DDL column registration is covered by the column-anchors section fixture)
 
   const d = S.buildDiagram(model);
   ok(!!nodeByTitle(d, 'dbo.Customers'), 'box: dbo.Customers');
@@ -152,16 +148,14 @@ section('embedded sample (default page text)');
 {
   const src = readSample();
   const model = S.parseScript(src);
-  ok(model.columnMap['dbo.vactiveparts'], 'CREATE VIEW dbo.vActiveParts registered');
-  const v = model.columnMap['dbo.vactiveparts'];
-  ok(v && v.cols.length === 3, 'view has 3 columns, got ' + (v ? v.cols.length : 0));
   const d = S.buildDiagram(model);
   ok(d.nodes.some(n => n.kind === 'apply'), 'apply boxes present');
   ok(d.nodes.some(n => n.kind === 'subquery'), 'subquery boxes present');
   ok(d.edges.some(e => e.kind === 'join'), 'join edges present');
   ok(d.nodes.some(n => n.title === 'dbo.vActiveParts'), 'view box present');
   const viewNode = d.nodes.find(n => n.title === 'dbo.vActiveParts');
-  ok(viewNode && viewNode.cols.length === 3, 'view box shows registered columns');
+  ok(viewNode && (!viewNode.cols || viewNode.cols.length === 0),
+    'view box has no registered columns (sample carries no view DDL)');
 }
 
 /* ---------- formatter ---------- */
@@ -403,7 +397,9 @@ section('samples folder removed, single hardcoded sample');
   ok(keys.length === 1, 'exactly one embedded sample, got ' + keys.length);
   ok(keys[0] === 'default', 'embedded sample key is "default"');
   const src = readSample();
-  ok(src.startsWith('CREATE TABLE'), 'embedded sample starts with the first statement (no header banner)');
+  const firstSql = src.split('\n').find(l => l.trim() && !l.trim().startsWith('--'));
+  ok(firstSql && firstSql.trim().startsWith('SELECT'),
+    'embedded sample starts with the first statement (no header banner)');
   ok(!src.includes('===='), 'embedded sample has no banner header');
   ok(!src.includes('Sample 4'), 'embedded sample has no "Sample 4" header text');
 }
@@ -459,6 +455,122 @@ section('tier-1 syntax errors');
     const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
     ok(html.indexOf('id="err-badge"') >= 0, 'index.html has the #err-badge toolbar element');
   }
+}
+
+/* ---------- edge routing: side lanes, no pierce, no overlaps ---------- */
+section('edge routing (side lanes, no overlaps)');
+{
+  function segHitsRect(x1, y1, x2, y2, r) {
+    var pad = 2;
+    if (y1 === y2) { // horizontal segment
+      var lo = Math.min(x1, x2), hi = Math.max(x1, x2);
+      return y1 > r.y + pad && y1 < r.y + r.h - pad && hi > r.x + pad && lo < r.x + r.w - pad;
+    }
+    if (x1 === x2) { // vertical segment
+      var lo2 = Math.min(y1, y2), hi2 = Math.max(y1, y2);
+      return x1 > r.x + pad && x1 < r.x + r.w - pad && hi2 > r.y + pad && lo2 < r.y + r.h - pad;
+    }
+    return false;
+  }
+
+  function audit(src, label, minRouted) {
+    var d = S.buildDiagram(S.parseScript(src));
+    var routes = S.edgeRoutes(d.nodes, d.edges);
+    var routed = [];
+    d.edges.forEach(function (e, i) { if (routes[i]) routed.push({ e: e, rt: routes[i] }); });
+    ok(routed.length >= minRouted, label + ': ' + routed.length + ' routed edges (want >= ' + minRouted + ')');
+    var problems = [];
+    // per driver: lanes, exit heights and entry heights must all be distinct
+    var byDriver = {};
+    routed.forEach(function (r) {
+      (byDriver[r.rt.drv.id] || (byDriver[r.rt.drv.id] = [])).push(r);
+    });
+    Object.keys(byDriver).forEach(function (k) {
+      var g = byDriver[k];
+      var lanes = g.map(function (r) { return r.rt.laneX; });
+      if (new Set(lanes).size !== lanes.length) problems.push('shared lane in driver ' + k);
+      var sys = g.map(function (r) { return r.rt.sy; });
+      if (new Set(sys).size !== sys.length) problems.push('shared exit height in driver ' + k);
+      var eys = g.map(function (r) { return r.rt.entryY; });
+      if (new Set(eys).size !== eys.length) problems.push('shared entry height in driver ' + k);
+    });
+    // no routed segment may pierce a box other than its own endpoints
+    routed.forEach(function (r) {
+      var segs = [
+        [r.rt.sx, r.rt.sy, r.rt.laneX, r.rt.sy],
+        [r.rt.laneX, r.rt.sy, r.rt.laneX, r.rt.entryY],
+        [r.rt.laneX, r.rt.entryY, r.rt.ex, r.rt.entryY]
+      ];
+      segs.forEach(function (sg) {
+        d.nodes.forEach(function (n) {
+          if (n === r.rt.drv || n === r.rt.child) return;
+          if (segHitsRect(sg[0], sg[1], sg[2], sg[3], n)) {
+            problems.push((r.e.label || '?') + ' pierces ' + n.title);
+          }
+        });
+      });
+    });
+    ok(problems.length === 0,
+      label + ': routing clean' + (problems.length ? ' — ' + JSON.stringify(problems) : ''));
+    return { d: d, routes: routes, routed: routed };
+  }
+
+  var samp = audit(readSample(), 'embedded sample', 4);
+  var joinRouted = samp.d.edges.some(function (e, i) { return e.kind === 'join' && samp.routes[i]; });
+  ok(!joinRouted, 'join edges are not lane-routed (stay straight)');
+  var rt0 = samp.routed[0].rt;
+  ok(rt0.side === 'L' && rt0.sx === rt0.drv.x, 'left-side routing exits on the driver left edge');
+  ok(rt0.ex === rt0.child.x, 'entry meets the child left edge');
+  ok(rt0.laneX < rt0.drv.x, 'lane sits left of the box column');
+  ok(rt0.entryY > rt0.child.y && rt0.entryY < rt0.child.y + rt0.child.h, 'entry height is the child mid-height');
+  audit(APPLY_SRC, 'applies fixture', 2);
+  audit(SUBQ_SRC, 'subqueries fixture', 0);
+  audit(JOIN_SRC, 'joins fixture', 0);
+}
+
+/* ---------- column-accurate join anchors (attach at the matched field row) ---------- */
+section('column-accurate join anchors');
+{
+  const COL_SRC = [
+    'CREATE TABLE dbo.Customers (CustomerId INT, CompanyName NVARCHAR(200), Country NVARCHAR(50));',
+    'CREATE TABLE dbo.Orders (OrderId INT, CustomerId INT, OrderDate DATE, Status NVARCHAR(20));',
+    'SELECT c.CompanyName, o.OrderId',
+    'FROM dbo.Customers c',
+    'INNER JOIN dbo.Orders o ON o.CustomerId = c.CustomerId;'
+  ].join('\n');
+  const dJ = S.buildDiagram(S.parseScript(COL_SRC));
+  const cj = nodeByTitle(dJ, 'dbo.Customers');
+  const oj = nodeByTitle(dJ, 'dbo.Orders');
+  ok(cj && oj && cj.cols && cj.cols.length === 3 && oj.cols && oj.cols.length === 4,
+    'DDL columns reach the diagram nodes');
+  ok(cj.cols[0].name === 'CustomerId' && /INT/i.test(cj.cols[0].type), 'CustomerId typed INT');
+  ok(cj.cols[2].type === 'NVARCHAR(50)', 'Country typed NVARCHAR(50)');
+  const eCO = dJ.edges.find(e => e.kind === 'join' && e.from === cj.id && e.to === oj.id);
+  ok(eCO && eCO.fromCol === 'CustomerId' && eCO.toCol === 'CustomerId',
+    'join edge records matched column names, got ' + JSON.stringify(eCO && [eCO.fromCol, eCO.toCol]));
+  const rCust = S.rowY(cj, 'CustomerId');
+  const anch = S.joinAnchor(cj, oj, 'CustomerId', 'CustomerId');
+  ok(rCust != null && anch[1] === rCust,
+    'anchor attaches at CustomerId row center, got y=' + anch[1] + ' want ' + rCust);
+  ok(rCust !== cj.y + cj.h / 2, 'row center differs from box center (sanity)');
+  ok(S.rowY(cj, 'CompanyName') === rCust + 22, 'successive column rows are 22px apart');
+  ok(S.rowY(oj, 'CustomerId') === S.rowY(oj, 'OrderId') + 22, 'Orders CustomerId is row 2');
+  const anchFall = S.joinAnchor(cj, oj, 'Nope', 'Nope');
+  ok(anchFall[1] === cj.y + cj.h / 2 && anchFall[3] === oj.y + oj.h / 2,
+    'unknown columns fall back to box centers');
+  // no DDL in scope: a box showing only selectedCols still resolves rows
+  const dS = S.buildDiagram(S.parseScript(readSample()));
+  const sup = nodeByTitle(dS, 'dbo.Suppliers');
+  ok(sup && S.rowY(sup, 'SupplierId') != null,
+    'selectedCols-only box resolves row for SupplierId');
+  // CREATE VIEW column registration (the sample no longer carries view DDL)
+  const VIEW_SRC = [
+    "CREATE VIEW dbo.vBigOrders AS SELECT OrderId, CustomerId FROM dbo.Orders WHERE Status = 'BIG';",
+    'SELECT v.OrderId FROM dbo.vBigOrders AS v;'
+  ].join('\n');
+  const mV = S.parseScript(VIEW_SRC);
+  ok(mV.columnMap['dbo.vbigorders'] && mV.columnMap['dbo.vbigorders'].cols.length === 2,
+    'CREATE VIEW registers columns');
 }
 
 console.log('\n================');

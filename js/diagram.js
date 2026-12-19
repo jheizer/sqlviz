@@ -269,7 +269,18 @@
         if (!keysTxt && j.usingCols && j.usingCols.length) {
           keysTxt = 'USING (' + j.usingCols.join(', ') + ')';
         }
-        edges.push({ from: from.id, to: to.id, kind: 'join', label: j.joinType, keys: keysTxt });
+        // matched column name per endpoint (for column-accurate anchors)
+        var fromCol = null, toCol = null;
+        pairs.forEach(function (p) {
+          var ln = resolveQualifier(p.left), rn = resolveQualifier(p.right);
+          if (!fromCol && (ln === from || rn === from)) fromCol = lastPart(ln === from ? p.left : p.right);
+          if (!toCol && (ln === to || rn === to)) toCol = lastPart(ln === to ? p.left : p.right);
+        });
+        if (!fromCol && !toCol && j.usingCols && j.usingCols.length) {
+          fromCol = toCol = String(j.usingCols[0]);
+        }
+        edges.push({ from: from.id, to: to.id, kind: 'join', label: j.joinType, keys: keysTxt,
+                     fromCol: fromCol, toCol: toCol });
       });
 
       // --- pass 3: subqueries (select list / WHERE) + unions ---
@@ -628,7 +639,7 @@
     });
 
     diagram.edges.forEach(function (e) {
-      var path = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       path.setAttribute('class', 'edge edge-' + e.kind);
       path.dataset.from = e.from;
       path.dataset.to = e.to;
@@ -663,29 +674,126 @@
     return { canvas: canvas, nodeEls: nodeEls, svg: svg };
   }
 
-  function anchorPoints(a, b) {
+  /* ---------------- edge geometry ---------------- */
+
+  function lastPart(q) {
+    var s = String(q == null ? '' : q);
+    var i = s.lastIndexOf('.');
+    return i >= 0 ? s.slice(i + 1) : s;
+  }
+
+  // column names as rendered inside a box (cols, else selectedCols), capped at MAX_ROWS
+  function renderedColNames(node) {
+    if (node.cols && node.cols.length) {
+      return node.cols.slice(0, MAX_ROWS).map(function (c) { return c.name; });
+    }
+    if (node.selectedCols && node.selectedCols.length) {
+      return node.selectedCols.slice(0, MAX_ROWS);
+    }
+    return null;
+  }
+
+  var ROW_RENDER_H = 22; // CSS .dnode-col: 12px/20px line-height + 1px padding top/bottom
+  var BODY_PAD_TOP = 6;  // CSS .dnode-body padding-top
+
+  // vertical center of a column's rendered row, or null when not displayed
+  function rowY(node, colName) {
+    var names = renderedColNames(node);
+    if (!names || colName == null) return null;
+    var lc = String(colName).toLowerCase();
+    for (var i = 0; i < names.length; i++) {
+      if (String(names[i]).toLowerCase() === lc) {
+        return node.y + HEADER_H + BODY_PAD_TOP + i * ROW_RENDER_H + ROW_RENDER_H / 2;
+      }
+    }
+    return null;
+  }
+
+  // Anchor a straight edge between two boxes. When the matched column row is
+  // known on a side, attach at that row's center (ER-diagram style) instead of
+  // the box center; fall back to box centers otherwise.
+  function joinAnchor(a, b, aCol, bCol) {
     var acx = a.x + a.w / 2, acy = a.y + a.h / 2;
     var bcx = b.x + b.w / 2, bcy = b.y + b.h / 2;
     var dx = bcx - acx, dy = bcy - acy;
     if (Math.abs(dx) >= Math.abs(dy)) {
-      if (dx >= 0) return [a.x + a.w, acy, b.x, bcy];
-      return [a.x, acy, b.x + b.w, bcy];
+      var ay = rowY(a, aCol), by = rowY(b, bCol);
+      if (ay == null) ay = acy;
+      if (by == null) by = bcy;
+      if (dx >= 0) return [a.x + a.w, ay, b.x, by];
+      return [a.x, ay, b.x + b.w, by];
     }
     if (dy >= 0) return [acx, a.y + a.h, bcx, b.y];
     return [acx, a.y, bcx, b.y + b.h];
   }
 
+  /* Orthogonal side-lane routing for apply/subquery edges whose child box is
+   * stacked directly under its driver. Straight center-to-center lines would
+   * share one vertical corridor and pierce the boxes stacked above the target,
+   * so each edge gets its own exit height on the driver's side, its own
+   * vertical lane in the empty gap corridor, and a side entry at the child's
+   * mid-height. Pure geometry; exported for tests. */
+  var LANE_GAP = 26;   // lane distance from the box column
+  var LANE_STEP = 14;  // per-edge lane offset so parallel lanes never coincide
+
+  function edgeRoutes(nodes, edges) {
+    var byId = {};
+    nodes.forEach(function (n) { byId[n.id] = n; });
+    var groups = {};
+    edges.forEach(function (e, i) {
+      if (e.kind !== 'apply' && e.kind !== 'subquery') return;
+      var a = byId[e.from], b = byId[e.to];
+      if (!a || !b) return;
+      if (b.y <= a.y + a.h) return; // child not below its driver: keep straight
+      (groups[e.from] || (groups[e.from] = [])).push({ i: i, e: e, drv: a, child: b });
+    });
+    var routes = {};
+    Object.keys(groups).forEach(function (key) {
+      var list = groups[key];
+      list.sort(function (p, q) { return p.child.y - q.child.y; }); // stack order
+      var drv = list[0].drv;
+      var colLeft = Math.min.apply(null, list.map(function (o) { return o.child.x; }));
+      var colRight = Math.max.apply(null, list.map(function (o) { return o.child.x + o.child.w; }));
+      var leftSide = drv.x >= 88; // enough room for lanes on the left?
+      var n = list.length;
+      list.forEach(function (o, idx) {
+        routes[o.i] = {
+          side: leftSide ? 'L' : 'R',
+          sx: leftSide ? drv.x : drv.x + drv.w,
+          sy: drv.y + drv.h * (idx + 1) / (n + 1),
+          laneX: leftSide ? colLeft - LANE_GAP - idx * LANE_STEP
+                          : colRight + LANE_GAP + idx * LANE_STEP,
+          ex: leftSide ? o.child.x : o.child.x + o.child.w,
+          entryY: o.child.y + o.child.h / 2,
+          drv: drv, child: o.child, edge: o.e
+        };
+      });
+    });
+    return routes;
+  }
+
+  function routeD(rt) {
+    return 'M ' + rt.sx + ' ' + rt.sy + ' H ' + rt.laneX + ' V ' + rt.entryY + ' H ' + rt.ex;
+  }
+
   function redrawEdges(diagram) {
     var byId = {};
     diagram.nodes.forEach(function (n) { byId[n.id] = n; });
-    diagram.edges.forEach(function (e) {
+    var routes = edgeRoutes(diagram.nodes, diagram.edges);
+    diagram.edges.forEach(function (e, i) {
       var a = byId[e.from], b = byId[e.to];
       if (!a || !b || !e._path) return;
-      var pts = anchorPoints(a, b);
-      e._path.setAttribute('x1', pts[0]);
-      e._path.setAttribute('y1', pts[1]);
-      e._path.setAttribute('x2', pts[2]);
-      e._path.setAttribute('y2', pts[3]);
+      var rt = routes[i];
+      if (rt) {
+        e._path.setAttribute('d', routeD(rt));
+        var ly = (rt.sy + rt.entryY) / 2;
+        e._label.setAttribute('x', rt.side === 'L' ? rt.laneX - 6 : rt.laneX + 6);
+        e._label.setAttribute('y', ly + 4);
+        e._label.setAttribute('text-anchor', rt.side === 'L' ? 'end' : 'start');
+        return; // routed edges carry no key labels
+      }
+      var pts = joinAnchor(a, b, e.fromCol, e.toCol);
+      e._path.setAttribute('d', 'M ' + pts[0] + ' ' + pts[1] + ' L ' + pts[2] + ' ' + pts[3]);
       var mx = (pts[0] + pts[2]) / 2;
       var my = (pts[1] + pts[3]) / 2;
       e._label.setAttribute('x', mx);
@@ -747,6 +855,9 @@
   S.renderDiagram = renderDiagram;
   S.clearPositions = clearPositions;
   S.redrawEdges = redrawEdges;
+  S.edgeRoutes = edgeRoutes;
+  S.rowY = rowY;
+  S.joinAnchor = joinAnchor;
   S.getZoom = function () { return zoom; };
   S.clampZoom = clampZoom;
   S.zoomBy = zoomBy;
