@@ -638,20 +638,15 @@
       nodeEls[n.id] = el;
     });
 
+    // Two passes: ALL labels first, then ALL paths on top. A label's 4px
+    // background halo must never paint over a line — otherwise it cuts a
+    // blank section out of it (visible as a gap in the connector). With
+    // labels underneath, lines stay continuous whatever the layout.
     diagram.edges.forEach(function (e) {
-      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      path.setAttribute('class', 'edge edge-' + e.kind);
-      path.dataset.from = e.from;
-      path.dataset.to = e.to;
-      var titleEl = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-      titleEl.textContent = (e.label || '') + (e.keys ? ' — ' + e.keys : '');
-      path.appendChild(titleEl);
-      svg.appendChild(path);
       var label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
       label.setAttribute('class', 'edge-label label-' + e.kind);
       label.textContent = e.label || '';
       svg.appendChild(label);
-      e._path = path;
       e._label = label;
       e._label2 = null;
       if (e.keys) {
@@ -663,6 +658,17 @@
         svg.appendChild(label2);
         e._label2 = label2;
       }
+    });
+    diagram.edges.forEach(function (e) {
+      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('class', 'edge edge-' + e.kind);
+      path.dataset.from = e.from;
+      path.dataset.to = e.to;
+      var titleEl = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      titleEl.textContent = (e.label || '') + (e.keys ? ' — ' + e.keys : '');
+      path.appendChild(titleEl);
+      svg.appendChild(path);
+      e._path = path;
     });
 
     liveCanvas = canvas;
