@@ -208,7 +208,7 @@ main { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
 }
 .dnode.highlightable { cursor: pointer; }
 .dnode.highlightable:hover { border-color: var(--accent); }
-.dnode.selected { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold), 0 4px 14px rgba(0,0,0,.45); }
+.dnode.selected, .dnode.cursor-lit { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold), 0 4px 14px rgba(0,0,0,.45); }
 .dnode.dragging { opacity: 0.85; z-index: 50; }
 
 .dnode-header {
