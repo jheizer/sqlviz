@@ -119,6 +119,46 @@
     }
   }
 
+  /* ------- cursor → box reverse highlight -------
+   * Caret on a table/view/CTE name or alias in the SQL pane lights the
+   * matching diagram box with the same gold "lit" visual box-click uses
+   * (CSS: .dnode.cursor-lit mirrors .dnode.selected). Resolution is pure
+   * (js/cursor.js); the class is independent of box selection state, so
+   * the box → SQL direction, gold ranges and the #hl overlay stay
+   * untouched, and lighting a box never feeds back into the caret logic. */
+  var cursorTimer = null;
+  var cursorLitId = null;
+
+  function clearCursorLit() {
+    if (cursorLitId && state.rendered && state.rendered.nodeEls) {
+      var prev = state.rendered.nodeEls[cursorLitId];
+      if (prev) prev.classList.remove('cursor-lit');
+    }
+    cursorLitId = null;
+  }
+
+  function updateCursorHighlight() {
+    if (cursorTimer) { clearTimeout(cursorTimer); cursorTimer = null; }
+    clearCursorLit();
+    if (!state.diagram || !state.rendered || !state.rendered.nodeEls) return;
+    var resolved;
+    try {
+      // reuse the already-parsed model when it matches the pane text (free)
+      resolved = S.tableAtCursor(el.sql.value, el.sql.selectionStart,
+        state.model && state.model.src === el.sql.value ? state.model : null);
+    } catch (e) { return; } // the resolver must never break the app
+    if (!resolved) return;
+    var node = S.nodeForTable(state.diagram, resolved);
+    if (!node || !state.rendered.nodeEls[node.id]) return;
+    cursorLitId = node.id;
+    state.rendered.nodeEls[node.id].classList.add('cursor-lit');
+  }
+
+  function scheduleCursorHighlight() {
+    if (cursorTimer) clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(updateCursorHighlight, 100);
+  }
+
   /* ---------------- render pipeline ---------------- */
 
   function doRender(live) {
@@ -156,9 +196,12 @@
           state.selectedNodeId = null;
         }
       }
+      // renderDiagram rebuilt the box elements — re-apply the cursor-lit box
+      updateCursorHighlight();
     } catch (err) {
       errorRanges = [];
       updateErrBadge();
+      clearCursorLit();
       el.status.textContent = 'Parse error: ' + err.message;
       el.diagram.innerHTML = '<div class="diagram-error">Could not parse this script: ' + esc(err.message) + '</div>';
     }
@@ -175,6 +218,7 @@
         paintHighlight(el.sql.value, mergeRanges([], errorRanges, S.syntaxRangesOf(el.sql.value))) + '\n';
       syncScroll();
       el.status.textContent = 'SQL formatted (keywords uppercased, indented). Press Parse / Render to refresh the diagram.';
+      scheduleCursorHighlight(); // caret offset now points into the new text
     } catch (err) {
       el.status.textContent = 'Format error: ' + err.message;
     }
@@ -204,6 +248,7 @@
         state.rendered = S.renderDiagram(el.diagram, state.model, state.diagram, { onNodeClick: highlightNode });
       }
       el.status.textContent = 'Layout reset.';
+      scheduleCursorHighlight(); // boxes were rebuilt — re-apply the lit one
     });
     $('err-badge').addEventListener('click', function () {
       var mark = el.hlInner.querySelector('mark.err');
@@ -237,6 +282,11 @@
         liveTimer = null;
         doRender(true);
       }, 350);
+    });
+    // cursor → box reverse highlight: caret movement re-resolves the table
+    // under the caret (debounced) and lights its diagram box
+    ['keyup', 'click', 'select', 'input'].forEach(function (evt) {
+      el.sql.addEventListener(evt, scheduleCursorHighlight);
     });
     el.sql.addEventListener('scroll', syncScroll);
     el.sql.addEventListener('keydown', function (ev) {

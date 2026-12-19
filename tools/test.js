@@ -15,6 +15,7 @@ function load(f) {
 load('js/tokenizer.js');
 load('js/highlight.js'); // syntax coloring: pure range/span functions (no DOM)
 load('js/parser.js');
+load('js/cursor.js'); // cursor → table resolver: pure, no DOM (tableAtCursor)
 load('js/formatter.js');
 load('js/diagram.js'); // buildDiagram is pure; renderDiagram needs DOM (not called here)
 load('js/samples.js'); // the one hardcoded sample (embedded text, page default)
@@ -728,6 +729,115 @@ section('column-accurate join anchors');
   const mV = S.parseScript(VIEW_SRC);
   ok(mV.columnMap['dbo.vbigorders'] && mV.columnMap['dbo.vbigorders'].cols.length === 2,
     'CREATE VIEW registers columns');
+}
+
+/* ---------- cursor → table resolver (js/cursor.js) ----------
+ * tableAtCursor(src, offset) -> { table, alias, col } | null — the pure
+ * half of the box → SQL reverse direction exercised headlessly. */
+section('cursor resolver: tableAtCursor');
+{
+  const at = (src, needle, from) => {
+    const i = src.indexOf(needle, from || 0);
+    if (i < 0) throw new Error('test needle not found: ' + needle);
+    return i;
+  };
+  const atEnd = (src, needle, from) => at(src, needle, from) + needle.length;
+  const eq = (r, table, alias, col, msg) => {
+    ok(r !== null && r.table === table && r.alias === alias && r.col === col,
+      msg + (r ? '  → ' + JSON.stringify(r) : '  → null'));
+  };
+  const isNull = (r, msg) => ok(r === null,
+    msg + '  → null' + (r ? ' (got ' + JSON.stringify(r) + ')' : ''));
+
+  /* --- the embedded default sample --- */
+  const Smp = readSample();
+  eq(S.tableAtCursor(Smp, atEnd(Smp, 'dbo.Suppliers')), 'dbo.Suppliers', null, null,
+    'caret right after dbo.Suppliers (FROM)');
+  eq(S.tableAtCursor(Smp, at(Smp, 's.SupplierId')), 'dbo.Suppliers', 's', 'SupplierId',
+    'caret on alias s in s.SupplierId');
+  eq(S.tableAtCursor(Smp, at(Smp, 's.SupplierId') + 2), 'dbo.Suppliers', 's', 'SupplierId',
+    'caret on the column part of s.SupplierId');
+  eq(S.tableAtCursor(Smp, atEnd(Smp, 'dbo.Suppliers AS s') - 1), 'dbo.Suppliers', 's', null,
+    'caret on bare alias s after AS');
+  eq(S.tableAtCursor(Smp, at(Smp, 'v.PartId')), 'dbo.vActiveParts', 'v', 'PartId',
+    'caret on alias v (view)');
+  eq(S.tableAtCursor(Smp, at(Smp, 'SplitString')), 'dbo.SplitString', null, null,
+    'caret on TVF name in CROSS APPLY');
+  eq(S.tableAtCursor(Smp, at(Smp, 'tag.Value')), 'dbo.SplitString', 'tag', 'Value',
+    'caret on apply alias tag → TVF box');
+  eq(S.tableAtCursor(Smp, at(Smp, 'po.Vendor', at(Smp, 'OUTER APPLY'))), 'dbo.PurchaseOrders', 'po', 'Vendor',
+    'caret on po inside the OUTER APPLY sub-block');
+  eq(S.tableAtCursor(Smp, at(Smp, 'po2.OrderDate')), 'dbo.PurchaseOrders', 'po2', 'OrderDate',
+    'caret on po2 inside the scalar subquery block');
+  eq(S.tableAtCursor(Smp, at(Smp, 'p.PartId')), 'dbo.Parts', 'p', 'PartId',
+    'correlated p.PartId inside subquery walks out to enclosing block');
+  isNull(S.tableAtCursor(Smp, at(Smp, "'US'") + 2), 'caret inside string literal');
+  isNull(S.tableAtCursor(Smp, at(Smp, 'Supplier spend')), 'caret inside line comment');
+  isNull(S.tableAtCursor(Smp, at(Smp, 'WHERE')), 'caret on WHERE keyword');
+  isNull(S.tableAtCursor(Smp, at(Smp, 'SUM')), 'caret on SUM (aggregate, not a table)');
+  isNull(S.tableAtCursor(Smp, 0), 'caret at offset 0 (comment start)');
+
+  /* --- JOIN_SRC: qualified name, aliases, strings, comments, keywords --- */
+  eq(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, 'Customers')), 'dbo.Customers', null, null,
+    'bare last part of a qualified ref resolves the table');
+  eq(S.tableAtCursor(JOIN_SRC, atEnd(JOIN_SRC, 'dbo.Customers')), 'dbo.Customers', null, null,
+    'caret right after dbo.Customers');
+  eq(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, 'c.CompanyName')), 'dbo.Customers', 'c', 'CompanyName',
+    'alias.column resolves via FROM alias');
+  eq(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, 'o ON')), 'dbo.Orders', 'o', null,
+    'bare JOIN alias resolves to that block\'s table');
+  eq(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, 'oi.OrderId')), 'dbo.OrderItems', 'oi', 'OrderId',
+    'LEFT JOIN alias resolves');
+  isNull(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, "'USA'") + 2), 'caret inside string → null');
+  isNull(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, 'Top customers')), 'caret inside comment → null');
+  isNull(S.tableAtCursor(JOIN_SRC, at(JOIN_SRC, 'GROUP BY')), 'caret on GROUP keyword → null');
+
+  /* --- second query block resolves to THAT block's tables (rule 5) --- */
+  const TWO_SRC = 'SELECT a.X FROM dbo.T1 AS a;\nSELECT b.Y FROM dbo.T2 AS b;';
+  eq(S.tableAtCursor(TWO_SRC, at(TWO_SRC, 'a.X')), 'dbo.T1', 'a', 'X',
+    'first block alias a → T1');
+  eq(S.tableAtCursor(TWO_SRC, at(TWO_SRC, 'b.Y')), 'dbo.T2', 'b', 'Y',
+    'second block alias b → T2 (not T1)');
+  eq(S.tableAtCursor(TWO_SRC, atEnd(TWO_SRC, 'dbo.T2')), 'dbo.T2', null, null,
+    'second block table name → T2');
+
+  /* --- SUBQ_SRC: derived tables and the '(subquery)' sentinel --- */
+  eq(S.tableAtCursor(SUBQ_SRC, at(SUBQ_SRC, 'd.DeptName')), 'dbo.Departments', 'd', 'DeptName',
+    'alias inside derived table resolves in that sub-block');
+  eq(S.tableAtCursor(SUBQ_SRC, at(SUBQ_SRC, 'Departments', at(SUBQ_SRC, 'SELECT dept'))),
+    'dbo.Departments', null, null,
+    'second top-level statement resolves its own table');
+  isNull(S.tableAtCursor(SUBQ_SRC, at(SUBQ_SRC, 'dept.DeptName')),
+    'derived-table alias (subquery sentinel) → null');
+
+  /* --- CTEs and bare unqualified names --- */
+  const CTE_SRC = 'WITH Act AS (SELECT p.PartId FROM dbo.Parts p) SELECT a.PartId FROM Act AS a;';
+  eq(S.tableAtCursor(CTE_SRC, at(CTE_SRC, 'FROM Act') + 5), 'Act', null, null,
+    'CTE name resolves to itself');
+  eq(S.tableAtCursor(CTE_SRC, at(CTE_SRC, 'a.PartId')), 'Act', 'a', 'PartId',
+    'alias bound to the CTE resolves to the CTE');
+  eq(S.tableAtCursor('SELECT * FROM Parts;', at('SELECT * FROM Parts;', 'Parts')),
+    'Parts', null, null, 'bare unqualified table name');
+
+  /* --- degenerate inputs --- */
+  isNull(S.tableAtCursor('', 0), 'empty script → null');
+  isNull(S.tableAtCursor('SELECT 1', -1), 'negative offset → null');
+  isNull(S.tableAtCursor('SELECT 1', 99), 'offset past end → null');
+  isNull(S.tableAtCursor('SELECT 1 FROM', 13), 'caret on dangling FROM → null');
+}
+
+section('cursor resolver: nodeForTable');
+{
+  const d = S.buildDiagram(S.parseScript(JOIN_SRC));
+  const byTitle = S.nodeForTable(d, { table: 'dbo.Customers', alias: null, col: null });
+  ok(byTitle && byTitle.title === 'dbo.Customers', 'resolved table → node by title');
+  const byAlias = S.nodeForTable(d, { table: 'dbo.Orders', alias: 'o', col: 'OrderId' });
+  ok(byAlias && byAlias.title === 'dbo.Orders' && byAlias.alias === 'o',
+    'alias disambiguates to the right self-join-style node');
+  ok(S.nodeForTable(d, { table: 'dbo.Nope', alias: null, col: null }) === null,
+    'unknown table → no node');
+  ok(S.nodeForTable(d, null) === null, 'null resolved → no node');
+  ok(S.nodeForTable(null, { table: 'dbo.Customers' }) === null, 'null diagram → no node');
 }
 
 console.log('\n================');
