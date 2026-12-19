@@ -39,6 +39,7 @@ function nodeByTitle(diagram, titlePart) {
 /* Inline fixtures + the one hardcoded embedded sample (js/samples.js, key
  * "default") — there is no samples/ folder anymore. */
 const JOIN_SRC = [
+  '-- Top customers by quantity',
   'SELECT c.CompanyName, o.OrderId, SUM(oi.Qty) AS TotalQty',
   'FROM dbo.Customers c',
   'INNER JOIN dbo.Orders o ON o.CustomerId = c.CustomerId',
@@ -83,12 +84,7 @@ section('plain joins (inline fixture)');
 {
   const src = JOIN_SRC;
   const model = S.parseScript(src);
-  ok(model.columnMap['dbo.customers'], 'CREATE TABLE dbo.Customers registered');
-  const cust = model.columnMap['dbo.customers'];
-  ok(cust && cust.cols.length === 3, 'Customers has 3 columns, got ' + (cust ? cust.cols.length : 0));
-  ok(cust && cust.cols[0].name === 'CustomerId' && /INT/i.test(cust.cols[0].type),
-    'CustomerId typed INT, got ' + JSON.stringify(cust && cust.cols[0]));
-  ok(cust && cust.cols[2].type === 'NVARCHAR(50)', 'Country typed NVARCHAR(50), got ' + (cust ? cust.cols[2].type : ''));
+  // (DDL column registration is covered by the column-anchors section fixture)
 
   const d = S.buildDiagram(model);
   ok(!!nodeByTitle(d, 'dbo.Customers'), 'box: dbo.Customers');
@@ -152,16 +148,14 @@ section('embedded sample (default page text)');
 {
   const src = readSample();
   const model = S.parseScript(src);
-  ok(model.columnMap['dbo.vactiveparts'], 'CREATE VIEW dbo.vActiveParts registered');
-  const v = model.columnMap['dbo.vactiveparts'];
-  ok(v && v.cols.length === 3, 'view has 3 columns, got ' + (v ? v.cols.length : 0));
   const d = S.buildDiagram(model);
   ok(d.nodes.some(n => n.kind === 'apply'), 'apply boxes present');
   ok(d.nodes.some(n => n.kind === 'subquery'), 'subquery boxes present');
   ok(d.edges.some(e => e.kind === 'join'), 'join edges present');
   ok(d.nodes.some(n => n.title === 'dbo.vActiveParts'), 'view box present');
   const viewNode = d.nodes.find(n => n.title === 'dbo.vActiveParts');
-  ok(viewNode && viewNode.cols.length === 3, 'view box shows registered columns');
+  ok(viewNode && (!viewNode.cols || viewNode.cols.length === 0),
+    'view box has no registered columns (sample carries no view DDL)');
 }
 
 /* ---------- formatter ---------- */
@@ -403,7 +397,9 @@ section('samples folder removed, single hardcoded sample');
   ok(keys.length === 1, 'exactly one embedded sample, got ' + keys.length);
   ok(keys[0] === 'default', 'embedded sample key is "default"');
   const src = readSample();
-  ok(src.startsWith('CREATE TABLE'), 'embedded sample starts with the first statement (no header banner)');
+  const firstSql = src.split('\n').find(l => l.trim() && !l.trim().startsWith('--'));
+  ok(firstSql && firstSql.trim().startsWith('SELECT'),
+    'embedded sample starts with the first statement (no header banner)');
   ok(!src.includes('===='), 'embedded sample has no banner header');
   ok(!src.includes('Sample 4'), 'embedded sample has no "Sample 4" header text');
 }
@@ -459,6 +455,133 @@ section('tier-1 syntax errors');
     const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
     ok(html.indexOf('id="err-badge"') >= 0, 'index.html has the #err-badge toolbar element');
   }
+}
+
+/* ---------- edge routing: children fan out under the driver, diagonal spokes ---------- */
+section('edge routing (fan-out, no crossings)');
+{
+  // segments a route is made of, for the pierce audit
+  function routeSegs(rt) {
+    if (rt.kind === 'fan') return [[rt.x1, rt.y1, rt.x2, rt.y2]];
+    return [
+      [rt.x1, rt.y1, rt.x1, rt.midY],
+      [rt.x1, rt.midY, rt.x2, rt.midY],
+      [rt.x2, rt.midY, rt.x2, rt.y2]
+    ];
+  }
+
+  function audit(src, label, minRouted) {
+    var d = S.buildDiagram(S.parseScript(src));
+    var routes = S.edgeRoutes(d.nodes, d.edges);
+    var routed = [];
+    d.edges.forEach(function (e, i) { if (routes[i]) routed.push({ e: e, rt: routes[i] }); });
+    ok(routed.length >= minRouted, label + ': ' + routed.length + ' routed edges (want >= ' + minRouted + ')');
+    var problems = [];
+    // per driver: bottom ports distinct AND ordered by child-x, so spokes never cross
+    var byDriver = {};
+    routed.forEach(function (r) {
+      (byDriver[r.rt.drv.id] || (byDriver[r.rt.drv.id] = [])).push(r);
+    });
+    Object.keys(byDriver).forEach(function (k) {
+      var g = byDriver[k];
+      var ports = g.map(function (r) { return r.rt.x1; });
+      if (new Set(ports).size !== ports.length) problems.push('shared bottom port in driver ' + k);
+      var byPort = g.slice().sort(function (p, q) { return p.rt.x1 - q.rt.x1; });
+      var byChild = g.slice().sort(function (p, q) {
+        return (p.rt.child.x + p.rt.child.w / 2) - (q.rt.child.x + q.rt.child.w / 2);
+      });
+      for (var i = 0; i < g.length; i++) {
+        if (byPort[i].rt.child.id !== byChild[i].rt.child.id) { problems.push('fan crossing in driver ' + k); break; }
+      }
+    });
+    // no routed segment may pierce a box other than its own endpoints
+    routed.forEach(function (r) {
+      routeSegs(r.rt).forEach(function (sg) {
+        d.nodes.forEach(function (n) {
+          if (n === r.rt.drv || n === r.rt.child) return;
+          if (S.segHitsBox(sg[0], sg[1], sg[2], sg[3], n, 2)) {
+            problems.push((r.e.label || '?') + ' pierces ' + n.title);
+          }
+        });
+      });
+    });
+    ok(problems.length === 0,
+      label + ': routing clean' + (problems.length ? ' — ' + JSON.stringify(problems) : ''));
+    return { d: d, routes: routes, routed: routed };
+  }
+
+  var samp = audit(readSample(), 'embedded sample', 4);
+  var joinRouted = samp.d.edges.some(function (e, i) { return e.kind === 'join' && samp.routes[i]; });
+  ok(!joinRouted, 'join edges are not fan-routed (stay straight)');
+  var fans = samp.routed.filter(function (r) { return r.rt.kind === 'fan'; });
+  var elbows = samp.routed.filter(function (r) { return r.rt.kind === 'elbow'; });
+  ok(fans.length === 4, 'sample: all 4 applies/subqueries fan out as diagonals (got ' + fans.length + ')');
+  ok(elbows.length === 0, 'sample: clear band needs no elbows (got ' + elbows.length + ')');
+  var f0 = fans[0].rt;
+  ok(f0.x1 >= f0.drv.x && f0.x1 <= f0.drv.x + f0.drv.w, 'fan port sits on the driver bottom');
+  ok(f0.y1 === f0.drv.y + f0.drv.h, 'fan leaves the driver bottom edge');
+  ok(f0.y2 === f0.child.y, 'fan enters the child top edge');
+  ok(f0.x2 === f0.child.x + f0.child.w / 2, 'fan lands on the child top centre');
+  // the children themselves must be fanned out in one spread row, not a single file
+  var kids = [];
+  samp.routed.forEach(function (r) { if (kids.indexOf(r.rt.child) < 0) kids.push(r.rt.child); });
+  ok(kids.every(function (k) { return k.y === kids[0].y; }), 'sample: children fan in one row (same y)');
+  var byX = kids.slice().sort(function (a, b) { return a.x - b.x; });
+  var noOv = true;
+  for (var i = 0; i < byX.length - 1; i++) {
+    if (byX[i].x + byX[i].w > byX[i + 1].x) noOv = false;
+  }
+  ok(noOv, 'sample: fanned children do not overlap');
+  ok(byX[byX.length - 1].x - byX[0].x > 600,
+    'sample: children spread wide (span ' + (byX[byX.length - 1].x - byX[0].x) + 'px), not in a line');
+  audit(APPLY_SRC, 'applies fixture', 2);
+  audit(SUBQ_SRC, 'subqueries fixture', 0);
+  audit(JOIN_SRC, 'joins fixture', 0);
+}
+
+/* ---------- column-accurate join anchors (attach at the matched field row) ---------- */
+section('column-accurate join anchors');
+{
+  const COL_SRC = [
+    'CREATE TABLE dbo.Customers (CustomerId INT, CompanyName NVARCHAR(200), Country NVARCHAR(50));',
+    'CREATE TABLE dbo.Orders (OrderId INT, CustomerId INT, OrderDate DATE, Status NVARCHAR(20));',
+    'SELECT c.CompanyName, o.OrderId',
+    'FROM dbo.Customers c',
+    'INNER JOIN dbo.Orders o ON o.CustomerId = c.CustomerId;'
+  ].join('\n');
+  const dJ = S.buildDiagram(S.parseScript(COL_SRC));
+  const cj = nodeByTitle(dJ, 'dbo.Customers');
+  const oj = nodeByTitle(dJ, 'dbo.Orders');
+  ok(cj && oj && cj.cols && cj.cols.length === 3 && oj.cols && oj.cols.length === 4,
+    'DDL columns reach the diagram nodes');
+  ok(cj.cols[0].name === 'CustomerId' && /INT/i.test(cj.cols[0].type), 'CustomerId typed INT');
+  ok(cj.cols[2].type === 'NVARCHAR(50)', 'Country typed NVARCHAR(50)');
+  const eCO = dJ.edges.find(e => e.kind === 'join' && e.from === cj.id && e.to === oj.id);
+  ok(eCO && eCO.fromCol === 'CustomerId' && eCO.toCol === 'CustomerId',
+    'join edge records matched column names, got ' + JSON.stringify(eCO && [eCO.fromCol, eCO.toCol]));
+  const rCust = S.rowY(cj, 'CustomerId');
+  const anch = S.joinAnchor(cj, oj, 'CustomerId', 'CustomerId');
+  ok(rCust != null && anch[1] === rCust,
+    'anchor attaches at CustomerId row center, got y=' + anch[1] + ' want ' + rCust);
+  ok(rCust !== cj.y + cj.h / 2, 'row center differs from box center (sanity)');
+  ok(S.rowY(cj, 'CompanyName') === rCust + 22, 'successive column rows are 22px apart');
+  ok(S.rowY(oj, 'CustomerId') === S.rowY(oj, 'OrderId') + 22, 'Orders CustomerId is row 2');
+  const anchFall = S.joinAnchor(cj, oj, 'Nope', 'Nope');
+  ok(anchFall[1] === cj.y + cj.h / 2 && anchFall[3] === oj.y + oj.h / 2,
+    'unknown columns fall back to box centers');
+  // no DDL in scope: a box showing only selectedCols still resolves rows
+  const dS = S.buildDiagram(S.parseScript(readSample()));
+  const sup = nodeByTitle(dS, 'dbo.Suppliers');
+  ok(sup && S.rowY(sup, 'SupplierId') != null,
+    'selectedCols-only box resolves row for SupplierId');
+  // CREATE VIEW column registration (the sample no longer carries view DDL)
+  const VIEW_SRC = [
+    "CREATE VIEW dbo.vBigOrders AS SELECT OrderId, CustomerId FROM dbo.Orders WHERE Status = 'BIG';",
+    'SELECT v.OrderId FROM dbo.vBigOrders AS v;'
+  ].join('\n');
+  const mV = S.parseScript(VIEW_SRC);
+  ok(mV.columnMap['dbo.vbigorders'] && mV.columnMap['dbo.vbigorders'].cols.length === 2,
+    'CREATE VIEW registers columns');
 }
 
 console.log('\n================');

@@ -15,7 +15,8 @@
   var PAD = 10;
   var COL_GAP = 120;      // horizontal gap between table boxes in a row
   var PER_ROW = 5;        // tables per row before wrapping
-  var CHILD_GAP = 36;     // vertical gap between stacked child boxes
+  var CHILD_GAP = 36;     // vertical gap between a driver and its fanned child row
+  var FAN_GAP = 48;       // horizontal gap between child boxes fanned out under a driver
   var SECTION_GAP = 90;   // vertical gap between query sections
   var ORPHAN_COLS = 3;    // columns for the orphan-children grid
 
@@ -269,7 +270,18 @@
         if (!keysTxt && j.usingCols && j.usingCols.length) {
           keysTxt = 'USING (' + j.usingCols.join(', ') + ')';
         }
-        edges.push({ from: from.id, to: to.id, kind: 'join', label: j.joinType, keys: keysTxt });
+        // matched column name per endpoint (for column-accurate anchors)
+        var fromCol = null, toCol = null;
+        pairs.forEach(function (p) {
+          var ln = resolveQualifier(p.left), rn = resolveQualifier(p.right);
+          if (!fromCol && (ln === from || rn === from)) fromCol = lastPart(ln === from ? p.left : p.right);
+          if (!toCol && (ln === to || rn === to)) toCol = lastPart(ln === to ? p.left : p.right);
+        });
+        if (!fromCol && !toCol && j.usingCols && j.usingCols.length) {
+          fromCol = toCol = String(j.usingCols[0]);
+        }
+        edges.push({ from: from.id, to: to.id, kind: 'join', label: j.joinType, keys: keysTxt,
+                     fromCol: fromCol, toCol: toCol });
       });
 
       // --- pass 3: subqueries (select list / WHERE) + unions ---
@@ -347,7 +359,10 @@
       for (r = 0; r < tableRowCount; r++) rowHeights[r] = 0;
       blockTables.forEach(function (t) {
         var h = t.h;
-        (kidsByDriver[t.id] || []).forEach(function (k) { h += CHILD_GAP + k.h; });
+        var ks = kidsByDriver[t.id] || [];
+        // children fan out in ONE row under the driver, so the row only grows by
+        // the gap + the tallest child (not the sum of every child's height)
+        if (ks.length) h += CHILD_GAP + Math.max.apply(null, ks.map(function (k) { return k.h; }));
         if (h > rowHeights[t._row]) rowHeights[t._row] = h;
       });
       var rowY = [];
@@ -375,20 +390,23 @@
         });
         contentBottom = orphanTop + Math.max.apply(null, colHeights);
       }
-      // stack children under their drivers (orphans are placed first so a
-      // driver that is itself an orphan child already has final coordinates)
+      // fan children out horizontally in one row under their driver (orphans are
+      // placed first so a driver that is itself an orphan child has final coords)
       Object.keys(kidsByDriver).forEach(function (key) {
         if (key === '_orphans') return;
         var drv = null;
         nodes.forEach(function (n) { if (n.id === key) drv = n; });
         if (!drv) return;
+        var kids = kidsByDriver[key];
+        var totalW = kids.length * NODE_W + (kids.length - 1) * FAN_GAP;
+        // center the fan under the driver, but keep it on-canvas (never left of 48)
+        var fanLeft = Math.max(48, drv.x + drv.w / 2 - totalW / 2);
         var y = drv.y + drv.h + CHILD_GAP;
-        kidsByDriver[key].forEach(function (k) {
-          k.x = drv.x;
+        kids.forEach(function (k, i) {
+          k.x = fanLeft + i * (NODE_W + FAN_GAP);
           k.y = y;
-          y += k.h + CHILD_GAP;
         });
-        var bottom = y - CHILD_GAP;
+        var bottom = y + Math.max.apply(null, kids.map(function (k) { return k.h; }));
         if (bottom > contentBottom) contentBottom = bottom;
       });
 
@@ -627,20 +645,15 @@
       nodeEls[n.id] = el;
     });
 
+    // Two passes: ALL labels first, then ALL paths on top. A label's 4px
+    // background halo must never paint over a line — otherwise it cuts a
+    // blank section out of it (visible as a gap in the connector). With
+    // labels underneath, lines stay continuous whatever the layout.
     diagram.edges.forEach(function (e) {
-      var path = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-      path.setAttribute('class', 'edge edge-' + e.kind);
-      path.dataset.from = e.from;
-      path.dataset.to = e.to;
-      var titleEl = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-      titleEl.textContent = (e.label || '') + (e.keys ? ' — ' + e.keys : '');
-      path.appendChild(titleEl);
-      svg.appendChild(path);
       var label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
       label.setAttribute('class', 'edge-label label-' + e.kind);
       label.textContent = e.label || '';
       svg.appendChild(label);
-      e._path = path;
       e._label = label;
       e._label2 = null;
       if (e.keys) {
@@ -653,6 +666,17 @@
         e._label2 = label2;
       }
     });
+    diagram.edges.forEach(function (e) {
+      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('class', 'edge edge-' + e.kind);
+      path.dataset.from = e.from;
+      path.dataset.to = e.to;
+      var titleEl = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      titleEl.textContent = (e.label || '') + (e.keys ? ' — ' + e.keys : '');
+      path.appendChild(titleEl);
+      svg.appendChild(path);
+      e._path = path;
+    });
 
     liveCanvas = canvas;
     livePane = container.parentElement; // the scroll container (#diagram-pane)
@@ -663,29 +687,155 @@
     return { canvas: canvas, nodeEls: nodeEls, svg: svg };
   }
 
-  function anchorPoints(a, b) {
+  /* ---------------- edge geometry ---------------- */
+
+  function lastPart(q) {
+    var s = String(q == null ? '' : q);
+    var i = s.lastIndexOf('.');
+    return i >= 0 ? s.slice(i + 1) : s;
+  }
+
+  // column names as rendered inside a box (cols, else selectedCols), capped at MAX_ROWS
+  function renderedColNames(node) {
+    if (node.cols && node.cols.length) {
+      return node.cols.slice(0, MAX_ROWS).map(function (c) { return c.name; });
+    }
+    if (node.selectedCols && node.selectedCols.length) {
+      return node.selectedCols.slice(0, MAX_ROWS);
+    }
+    return null;
+  }
+
+  var ROW_RENDER_H = 22; // CSS .dnode-col: 12px/20px line-height + 1px padding top/bottom
+  var BODY_PAD_TOP = 6;  // CSS .dnode-body padding-top
+
+  // vertical center of a column's rendered row, or null when not displayed
+  function rowY(node, colName) {
+    var names = renderedColNames(node);
+    if (!names || colName == null) return null;
+    var lc = String(colName).toLowerCase();
+    for (var i = 0; i < names.length; i++) {
+      if (String(names[i]).toLowerCase() === lc) {
+        return node.y + HEADER_H + BODY_PAD_TOP + i * ROW_RENDER_H + ROW_RENDER_H / 2;
+      }
+    }
+    return null;
+  }
+
+  // Anchor a straight edge between two boxes. When the matched column row is
+  // known on a side, attach at that row's center (ER-diagram style) instead of
+  // the box center; fall back to box centers otherwise.
+  function joinAnchor(a, b, aCol, bCol) {
     var acx = a.x + a.w / 2, acy = a.y + a.h / 2;
     var bcx = b.x + b.w / 2, bcy = b.y + b.h / 2;
     var dx = bcx - acx, dy = bcy - acy;
     if (Math.abs(dx) >= Math.abs(dy)) {
-      if (dx >= 0) return [a.x + a.w, acy, b.x, bcy];
-      return [a.x, acy, b.x + b.w, bcy];
+      var ay = rowY(a, aCol), by = rowY(b, bCol);
+      if (ay == null) ay = acy;
+      if (by == null) by = bcy;
+      if (dx >= 0) return [a.x + a.w, ay, b.x, by];
+      return [a.x, ay, b.x + b.w, by];
     }
     if (dy >= 0) return [acx, a.y + a.h, bcx, b.y];
     return [acx, a.y, bcx, b.y + b.h];
   }
 
+  /* Fan routing for apply/subquery edges whose child boxes spread out in a row
+   * under their driver: each edge is a straight DIAGONAL from a port on the
+   * driver's BOTTOM edge to the child's TOP edge. Ports are spread along the
+   * driver bottom in the children's left-to-right order, so the diagonals fan
+   * out and never cross. If a diagonal would pierce another box (e.g. after a
+   * drag), fall back to an elbow: drop to the mid-gap, across, then down. Pure
+   * geometry; exported for tests. */
+  var PORT_PAD = 24;   // keep ports this far from the box corners
+
+  function clampPort(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  // Liang-Barsky segment vs AABB: true when segment (x1,y1)-(x2,y2) touches the
+  // box (inflated by margin m). Used to decide fan-vs-elbow.
+  function segHitsBox(x1, y1, x2, y2, nd, m) {
+    m = m || 0;
+    var dx = x2 - x1, dy = y2 - y1;
+    var t0 = 0, t1 = 1;
+    var p = [-dx, dx, -dy, dy];
+    var q = [x1 - (nd.x - m), (nd.x + nd.w + m) - x1, y1 - (nd.y - m), (nd.y + nd.h + m) - y1];
+    for (var i = 0; i < 4; i++) {
+      if (p[i] === 0) { if (q[i] < 0) return false; }
+      else {
+        var r = q[i] / p[i];
+        if (p[i] < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else { if (r < t0) return false; if (r < t1) t1 = r; }
+      }
+    }
+    return true;
+  }
+
+  function edgeRoutes(nodes, edges) {
+    var byId = {};
+    nodes.forEach(function (n) { byId[n.id] = n; });
+    var groups = {};
+    edges.forEach(function (e, i) {
+      if (e.kind !== 'apply' && e.kind !== 'subquery') return;
+      var a = byId[e.from], b = byId[e.to];
+      if (!a || !b) return;
+      if (b.y <= a.y + a.h) return; // child not below its driver: keep the join anchor
+      (groups[e.from] || (groups[e.from] = [])).push({ i: i, e: e, drv: a, child: b });
+    });
+    var routes = {};
+    Object.keys(groups).forEach(function (key) {
+      var list = groups[key];
+      // fan order: children left-to-right so the bottom ports never cross
+      list.sort(function (p, q) { return (p.child.x + p.child.w / 2) - (q.child.x + q.child.w / 2); });
+      var n = list.length;
+      list.forEach(function (o, idx) {
+        var a = o.drv, b = o.child;
+        var aBot = a.y + a.h, bTop = b.y;
+        var bcx = b.x + b.w / 2;
+        var portX;
+        if (n === 1) {
+          portX = clampPort(bcx, a.x + PORT_PAD, a.x + a.w - PORT_PAD);
+        } else {
+          portX = a.x + PORT_PAD + (a.w - 2 * PORT_PAD) * idx / (n - 1);
+        }
+        var blocked = nodes.some(function (nd) {
+          return nd !== a && nd !== b && segHitsBox(portX, aBot, bcx, bTop, nd, 2);
+        });
+        if (blocked) {
+          routes[o.i] = { kind: 'elbow', x1: portX, y1: aBot, midY: (aBot + bTop) / 2,
+                          x2: bcx, y2: bTop, drv: a, child: b, edge: o.e };
+        } else {
+          routes[o.i] = { kind: 'fan', x1: portX, y1: aBot, x2: bcx, y2: bTop,
+                          drv: a, child: b, edge: o.e };
+        }
+      });
+    });
+    return routes;
+  }
+
+  function routeD(rt) {
+    if (rt.kind === 'elbow') return 'M ' + rt.x1 + ' ' + rt.y1 + ' V ' + rt.midY + ' H ' + rt.x2 + ' V ' + rt.y2;
+    return 'M ' + rt.x1 + ' ' + rt.y1 + ' L ' + rt.x2 + ' ' + rt.y2;
+  }
+
   function redrawEdges(diagram) {
     var byId = {};
     diagram.nodes.forEach(function (n) { byId[n.id] = n; });
-    diagram.edges.forEach(function (e) {
+    var routes = edgeRoutes(diagram.nodes, diagram.edges);
+    diagram.edges.forEach(function (e, i) {
       var a = byId[e.from], b = byId[e.to];
       if (!a || !b || !e._path) return;
-      var pts = anchorPoints(a, b);
-      e._path.setAttribute('x1', pts[0]);
-      e._path.setAttribute('y1', pts[1]);
-      e._path.setAttribute('x2', pts[2]);
-      e._path.setAttribute('y2', pts[3]);
+      var rt = routes[i];
+      if (rt) {
+        e._path.setAttribute('d', routeD(rt));
+        var mx = (rt.x1 + rt.x2) / 2;
+        var my = rt.kind === 'elbow' ? rt.midY : (rt.y1 + rt.y2) / 2;
+        e._label.setAttribute('x', mx);
+        e._label.setAttribute('y', my - 6);
+        e._label.setAttribute('text-anchor', 'middle');
+        return; // routed edges carry no key labels
+      }
+      var pts = joinAnchor(a, b, e.fromCol, e.toCol);
+      e._path.setAttribute('d', 'M ' + pts[0] + ' ' + pts[1] + ' L ' + pts[2] + ' ' + pts[3]);
       var mx = (pts[0] + pts[2]) / 2;
       var my = (pts[1] + pts[3]) / 2;
       e._label.setAttribute('x', mx);
@@ -747,6 +897,10 @@
   S.renderDiagram = renderDiagram;
   S.clearPositions = clearPositions;
   S.redrawEdges = redrawEdges;
+  S.edgeRoutes = edgeRoutes;
+  S.segHitsBox = segHitsBox;
+  S.rowY = rowY;
+  S.joinAnchor = joinAnchor;
   S.getZoom = function () { return zoom; };
   S.clampZoom = clampZoom;
   S.zoomBy = zoomBy;

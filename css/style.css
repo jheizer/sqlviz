@@ -164,7 +164,7 @@ main { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
 
 .edge-layer { position: absolute; inset: 0; pointer-events: none; }
 
-.edge { stroke-width: 1.6; }
+.edge { fill: none; stroke-width: 1.6; }
 .edge-join { stroke: #5a7db0; }
 .edge-apply { stroke: var(--gold); stroke-dasharray: 7 5; }
 .edge-subquery { stroke: var(--purple); stroke-dasharray: 3 5; }
